@@ -182,6 +182,7 @@ class ResponseFormatter:
         producto = meta.get('producto') or ''
         year = meta.get('ejercicio') or ejercicio
         verbo = 'comprado' if meta.get('compras') else 'vendido'
+        cuando = f"{meta.get('mes_nombre')} de {year}" if meta.get('mes_nombre') else str(year)
         raw = 0
         if rows:
             lower = {str(clave).lower(): valor for clave, valor in rows[0].items()}
@@ -191,9 +192,9 @@ class ResponseFormatter:
         except (TypeError, ValueError):
             numero = str(raw)
         if producto:
-            msg = f"En {year} se han {verbo} {numero} {unidad} de {producto}."
+            msg = f"En {cuando} se han {verbo} {numero} {unidad} de {producto}."
         else:
-            msg = f"En {year} se han {verbo} {numero} {unidad}."
+            msg = f"En {cuando} se han {verbo} {numero} {unidad}."
         return {
             "text": msg,
             "answer": msg,
@@ -516,12 +517,12 @@ class ResponseFormatter:
                  })
                  label = f"{label} (con Proyección {target_year})"
      
-             title = LanguageService.get_text('chart_title', lang, label=label, ejercicio=ejercicio)
-             summary_html = ResponseFormatter._generate_consultant_summary(rows, ejercicio, label, lang)
-             text = summary_html + title
+             title = label or LanguageService.get_text('chart_title', lang, label=label, ejercicio=ejercicio)
+             text = title
      
              return {
                  "text": text,
+                 "answer": text,
                  "type": "table", # Force Table
                  "chart_config": {
                      "type": "line",
@@ -986,7 +987,63 @@ class ResponseFormatter:
         return summary
 
     @staticmethod
+    def _euros_hablados(valor) -> str:
+        try:
+            amount = f"{float(valor):,.2f}"
+        except (TypeError, ValueError):
+            amount = "0.00"
+        return amount.replace(',', 'X').replace('.', ',').replace('X', '.') + ' €'
+
+    @staticmethod
+    def _format_lados(label: str, rows: List[Dict], match_meta: Dict) -> Dict:
+        """Ventas y compras son dos cifras. No se suman ni se presentan como ranking."""
+        formatted_rows = []
+        labels = []
+        vals = []
+        frases = []
+        for r in rows:
+            nombre = str(r.get('label') or 'N/D')
+            importe = float(r.get('val') or r.get('neto') or r.get('importe') or 0)
+            ops = int(float(r.get('ops') or 0))
+            formatted_rows.append({
+                'label': nombre,
+                'val': importe,
+                'ops': ops,
+                'value': importe,
+            })
+            labels.append(nombre)
+            vals.append(importe)
+            documento = 'operación' if ops == 1 else 'operaciones'
+            frases.append(f"{nombre}: {ResponseFormatter._euros_hablados(importe)} en {ops} {documento}")
+        texto = f"{label}. " + ". ".join(frases) + "."
+        return {
+            "text": texto,
+            "answer": texto,
+            "type": "table",
+            "metric": "ambos",
+            "data": formatted_rows,
+            "sql": match_meta.get('sql'),
+            "key": match_meta.get('key'),
+            "source": match_meta.get('source'),
+            "limit": len(rows),
+            "chart_config": {
+                "type": "bar",
+                "indexAxis": "y",
+                "data": {
+                    "labels": labels,
+                    "datasets": [{
+                        "label": "Importe",
+                        "data": vals,
+                        "backgroundColor": ["#38bdf8", "#a855f7"],
+                    }],
+                },
+            },
+        }
+
+    @staticmethod
     def _format_table(label: str, ejercicio: int, rows: List[Dict], match_meta: Dict, limit: int, lang: str) -> Dict:
+        if (match_meta.get('intent_meta') or {}).get('lados'):
+            return ResponseFormatter._format_lados(label, rows, match_meta)
         formatted_rows = []
         labels = []
         vals = []
@@ -1227,41 +1284,11 @@ class ResponseFormatter:
                      
                      r['abc_badge'] = f"<span style='background: {color_abc}20; color: {color_abc}; padding: 2px 6px; border-radius: 4px; font-size: 0.8em; font-weight: bold;'>{abc}</span>"
         
-        # Determine Title
-        is_dynamic = "dynamic" in match_meta.get('key', '')
-        if str(match_meta.get('key') or '').startswith('named_') or match_meta.get('key') == 'year_analysis':
-             text = label
-        elif is_dynamic:
-             text = LanguageService.get_text('list_title', lang, label=label, ejercicio=ejercicio)
-        else:
-             tope_titulo = len(rows) if match_meta.get('completo') else limit
-             text = LanguageService.get_text('ranking_title', lang, label=label, ejercicio=ejercicio, limit=tope_titulo)
-
-        # [NEW] Append Consultant Summary
-        summary_html = ""
-        if is_comparison and locals().get('unique_series') and len(unique_series) >= 2:
-             # Need to construct pivoted rows for the summary
-             pivoted_summary_rows = []
-             p_map = {}
-             
-             for r in formatted_rows:
-                 lbl = r.get('label')
-                 serie = str(r.get('serie'))
-                 if lbl not in p_map: 
-                     p_map[lbl] = {'label': lbl}
-                     pivoted_summary_rows.append(p_map[lbl])
-                 
-                 p_map[lbl][serie] = float(r.get('val') or 0)
-                 p_map[lbl][f"{serie}_ops"] = int(r.get('ops') or 0)
-
-             summary_html = ResponseFormatter._generate_comparison_summary(pivoted_summary_rows, [str(s) for s in unique_series], label, lang)
-        else:
-             summary_html = ResponseFormatter._generate_consultant_summary(rows, ejercicio, label, lang, metric_mode=metric_mode)
-        
-        text = summary_html + text
+        text = label or 'Resultados'
 
         result = {
             "text": text,
+            "answer": text,
             "type": "table",
             "metric": metric_mode, # Add metric to allow frontend customization
             "data": formatted_rows,

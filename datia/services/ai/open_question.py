@@ -95,6 +95,8 @@ class OpenQuestion:
         orden_proveedor = OpenQuestion.clasificar_ranking_proveedor(folded)
         if orden_proveedor:
             return OpenQuestion._respuesta_ranking_proveedor(emp, year, orden_proveedor, n, folded)
+        if re.search(r'\bventas?\b', folded) and re.search(r'\bcompras?\b', folded):
+            return OpenQuestion._ventas_y_compras(emp, year, folded)
         # Un mes o un trimestre ya lo resuelve el constructor de consultas, con su filtro de fechas.
         if re.search(
             r'\b(mensual|por mes|mes a mes|trimestre|trimestral|semestre|semestral|semana|semanal|'
@@ -107,7 +109,7 @@ class OpenQuestion:
 
         pide_clientes = bool(re.search(r'\bclientes?\b', folded))
         pide_articulos = bool(re.search(r'\b(articulos?|productos?)\b', folded))
-        pide_proveedores = bool(re.search(r'\bproveedores?\b', folded))
+        pide_proveedores = bool(re.search(r'\bproveedor(?:es)?\b', folded))
         ranking = bool(re.search(r'\b(top|ranking|mejores|mejor|peores|peor|mayores|principales)\b', folded))
 
         if pide_clientes and pide_articulos and (ranking or 'margen' in folded or 'venta' in folded):
@@ -152,7 +154,7 @@ class OpenQuestion:
                     emp, year, n, extra, orden,
                 )
                 titulo = 'Clientes con margen negativo'
-            return OpenQuestion._match(sql, titulo, 'table', year, nota=OpenQuestion._nota_coste())
+                return OpenQuestion._match(sql, titulo, 'table', year, nota=OpenQuestion._nota_coste(), metric='margin')
 
         if 'margen' in folded and not re.search(r'\b(mensual|por mes|mes a mes)\b', folded):
             orden = f'(importe_neto_total - importe_coste_total) {direccion}'
@@ -162,14 +164,14 @@ class OpenQuestion:
                     'COALESCE(nombre, cliente)',
                     emp, year, n, 'importe_neto_total <> 0', orden,
                 )
-                return OpenQuestion._match(sql, f'Margen por cliente {year}', 'table', year, nota=OpenQuestion._nota_coste())
+                return OpenQuestion._match(sql, f'Margen por cliente {year}', 'table', year, nota=OpenQuestion._nota_coste(), metric='margin')
             if pide_articulos:
                 sql = _sql_listado(
                     'metrics_totales_empresa_ejercicio_articulo',
                     'COALESCE(descripcion, articulo)',
                     emp, year, n, 'importe_neto_total <> 0', orden,
                 )
-                return OpenQuestion._match(sql, f'Margen por artículo {year}', 'table', year, nota=OpenQuestion._nota_coste())
+                return OpenQuestion._match(sql, f'Margen por artículo {year}', 'table', year, nota=OpenQuestion._nota_coste(), metric='margin')
 
         conteo = re.search(
             r'\b(cuantos|cuantas|numero de|cantidad de)\s+(clientes|articulos|productos|proveedores|albaranes)\b',
@@ -198,16 +200,6 @@ class OpenQuestion:
             )
             return OpenQuestion._match(sql, titulo, 'conteo', year)
 
-        if re.search(r'\bventas?\b', folded) and re.search(r'\bcompras?\b', folded):
-            sql = (
-                f"SELECT 'Ventas' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
-                f"FROM metrics_totales_empresa_ejercicio WHERE empresa = {emp} AND ejercicio = {year} "
-                f"UNION ALL "
-                f"SELECT 'Compras' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
-                f"FROM metrics_totales_empresa_ejercicio_compra WHERE empresa = {emp} AND ejercicio = {year}"
-            )
-            return OpenQuestion._match(sql, f'Ventas y compras {year}', 'table', year)
-
         if re.search(r'\b(margen|coste|costo)\b', folded) and not re.search(
             r'\b(cliente|clientes|articulo|articulos|producto|productos|proveedor|proveedores|mensual|mes)\b',
             folded,
@@ -217,8 +209,48 @@ class OpenQuestion:
                 f"albaranes_count AS ops FROM metrics_totales_empresa_ejercicio "
                 f"WHERE empresa = {emp} AND ejercicio = {year}"
             )
-            return OpenQuestion._match(sql, f'Margen y coste {year}', 'card', year, nota=OpenQuestion._nota_coste())
+            return OpenQuestion._match(sql, f'Margen y coste {year}', 'card', year, nota=OpenQuestion._nota_coste(), metric='margin')
         return None
+
+    @staticmethod
+    def _mes_nombrado(folded):
+        meses = {
+            'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6,
+            'julio': 7, 'agosto': 8, 'septiembre': 9, 'setiembre': 9, 'octubre': 10,
+            'noviembre': 11, 'diciembre': 12,
+        }
+        hallados = re.findall(r'\b(' + '|'.join(meses) + r')\b', folded or '')
+        if len(set(hallados)) != 1:
+            return None
+        return meses[hallados[0]]
+
+    @staticmethod
+    def _ventas_y_compras(emp, year, folded):
+        mes = OpenQuestion._mes_nombrado(folded)
+        if mes:
+            sql = (
+                f"SELECT 'Ventas' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
+                f"FROM metrics_totales_empresa_ejercicio_mes WHERE empresa = {emp} AND ejercicio = {year} AND mes = {mes} "
+                f"UNION ALL "
+                f"SELECT 'Compras' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
+                f"FROM metrics_totales_empresa_ejercicio_compra_mes WHERE empresa = {emp} AND ejercicio = {year} AND mes = {mes}"
+            )
+            titulo = f'Ventas y compras {mes}/{year}'
+        else:
+            sql = (
+                f"SELECT 'Ventas' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
+                f"FROM metrics_totales_empresa_ejercicio WHERE empresa = {emp} AND ejercicio = {year} "
+                f"UNION ALL "
+                f"SELECT 'Compras' AS label, importe_neto_total AS val, importe_coste_total AS coste, albaranes_count AS ops "
+                f"FROM metrics_totales_empresa_ejercicio_compra WHERE empresa = {emp} AND ejercicio = {year}"
+            )
+            titulo = f'Ventas y compras {year}'
+        salida = OpenQuestion._match(sql, titulo, 'table', year)
+        meta = salida.get('intent_meta') or {}
+        meta['lados'] = True
+        meta['metric'] = 'ambos'
+        salida['intent_meta'] = meta
+        return salida
 
     @staticmethod
     def responder(question, empresa, ejercicio, limit=10, forzar_modelo=False):
@@ -289,7 +321,7 @@ class OpenQuestion:
             return None
         if not re.search(r'\b(mas|mayor|mayores|mejor|mejores|top|ranking|peor|peores|menos)\b', folded):
             return None
-        proveedor = bool(re.search(r'\bproveedores?\b', folded))
+        proveedor = bool(re.search(r'\bproveedor(?:es)?\b', folded))
         compra = bool(re.search(r'\bcompr\w*\b|\bgastos?\b', folded))
         quien = bool(re.search(r'\b(a quien|al que|el que|la que)\b', folded))
         if re.search(r'\b(cliente|clientes|venta|ventas)\b', folded) and not (proveedor or compra):
@@ -518,7 +550,7 @@ class OpenQuestion:
         return f"{float(valor):,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') + ' €'
 
     @staticmethod
-    def _match(sql, titulo, tipo, year, nota='', source='open_question', formula=''):
+    def _match(sql, titulo, tipo, year, nota='', source='open_question', formula='', metric='sales'):
         clave = 'conteo' if tipo == 'conteo' else 'open_question'
         out = {
             'key': clave,
@@ -528,7 +560,7 @@ class OpenQuestion:
             'label': titulo,
             'keep_label': True,
             'source': source,
-            'intent_meta': {'metric': 'sales', 'ejercicio': year, 'title': titulo},
+            'intent_meta': {'metric': metric or 'sales', 'ejercicio': year, 'title': titulo},
         }
         if nota:
             out['nota'] = nota
@@ -584,11 +616,11 @@ class OpenQuestion:
     @staticmethod
     def _es_de_negocio(folded: str) -> bool:
         return bool(re.search(
-            r'\b(venta|ventas|compra|compras|cliente|clientes|producto|productos|articulo|articulos|'
-            r'margen|coste|costo|albaran|albaranes|pedido|pedidos|factura|facturas|stock|proveedor|'
-            r'proveedores|tesoreria|presupuesto|saldo|familia|agente|ejercicio|ranking|importe|ticket|'
-            r'deuda|cobro|cobros|pago|pagos|facturacion|beneficio|rentabilidad|gasto|gastos|'
-            r'vendido|vendidos)\b',
+            r'\b(ventas?|compr\w*|clientes?|productos?|articulos?|'
+            r'margen|coste|costo|albaran\w*|pedidos?|factur\w*|stock|existencias?|inventario|'
+            r'kilos?|kg|kilogramos?|unidades?|bultos?|'
+            r'proveedor\w*|tesoreria|presupuesto|saldo|familia|agente|ejercicio|ranking|importe|ticket|precio|'
+            r'deuda|cobros?|pagos?|beneficio|rentabilidad|gastos?|vendid\w*|lineas?)\b',
             folded or '',
         ))
 

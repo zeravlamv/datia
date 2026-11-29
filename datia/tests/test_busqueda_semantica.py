@@ -150,13 +150,17 @@ class BusquedaSemanticaTests(SimpleTestCase):
         self.assertNotIn('importeneto', sql)
 
     def test_kilos_de_cafe_no_es_el_ranking_en_euros(self):
-        with patch.object(QueryBuilder, '_memory_hit', return_value=None):
+        with patch.object(QueryBuilder, '_memory_hit', return_value=None), patch.object(
+            QueryBuilder, '_medidas_empresa', return_value=['kg'],
+        ):
             resultado = QueryBuilder.build_from_nl('cuantos kilos de cafe se han vendido en 2025', self.context)
         sql = resultado.get('sql') or ''
         self.assertEqual(resultado.get('type'), 'cantidad')
         self.assertIn('datiadb_lineasalbarancliente', sql)
-        self.assertIn('importeneto / L.precio', sql)
+        self.assertIn('sum(l.unidades)', sql.lower())
+        self.assertIn('unidad_medida', sql.lower())
         self.assertIn('cafe', sql)
+        self.assertNotIn('importeneto / l.precio', sql.lower())
         self.assertNotIn('metrics_totales_empresa_ejercicio_articulo', sql)
 
     def test_importe_medio_sale_del_total_de_la_empresa(self):

@@ -1402,20 +1402,25 @@ class QueryBuilder:
         if not q:
             return None
         patterns = (
-            (r'(?:^|.*\b)(?:ventas?|facturacion|albaranes?|pedidos?)\s+(?:a|al|de|del|para)\s+(?:el cliente|cliente|los clientes)\s+(.+)$', 'cliente'),
-            (r'(?:^|.*\b)(?:compras?|gastos?)\s+(?:a|al|de|del|para)\s+(?:el proveedor|proveedor|los proveedores)\s+(.+)$', 'proveedor'),
-            (r'(?:^|.*\b)(?:ventas?|facturacion|albaranes?|pedidos?)\s+(?:a|al|de|del|para)\s+(.+)$', 'cliente'),
-            (r'(?:^|.*\b)(?:compras?|gastos?)\s+(?:a|al|de|del|para)\s+(.+)$', 'proveedor'),
-            (r'^(?:ventas?|facturacion)\s+(?!por\b)(.+)$', 'cliente'),
-            (r'^(?:compras?)\s+(?!por\b)(.+)$', 'proveedor'),
+            (r'(?:datos generales|ficha|informacion general|informacion|datos)\s+(?:del|de la|de el|de)?\s*cliente\s+(.+)$', 'cliente', True),
+            (r'(?:datos generales|ficha|informacion general|informacion|datos)\s+(?:del|de la|de el|de)?\s*proveedor\s+(.+)$', 'proveedor', True),
+            (r'(?:datos generales|ficha|informacion general)\s+(?:del|de la|de el|de)\s+(.+)$', 'ambos', True),
+            (r'(?:^|.*\b)(?:ventas?|facturacion|albaranes?|pedidos?)\s+(?:a|al|de|del|para)\s+(?:el cliente|cliente|los clientes)\s+(.+)$', 'cliente', False),
+            (r'(?:^|.*\b)(?:compras?|gastos?)\s+(?:a|al|de|del|para)\s+(?:el proveedor|proveedor|los proveedores)\s+(.+)$', 'proveedor', False),
+            (r'(?:^|.*\b)(?:ventas?|facturacion|albaranes?|pedidos?)\s+(?:a|al|de|del|para)\s+(.+)$', 'cliente', False),
+            (r'(?:^|.*\b)(?:compras?|gastos?)\s+(?:a|al|de|del|para)\s+(.+)$', 'proveedor', False),
+            (r'^(?:ventas?|facturacion)\s+(?!por\b)(.+)$', 'cliente', False),
+            (r'^(?:compras?)\s+(?!por\b)(.+)$', 'proveedor', False),
         )
         kind = None
         name = None
-        for pattern, party_kind in patterns:
+        ficha = False
+        for pattern, party_kind, es_ficha in patterns:
             found = re.search(pattern, q)
             if found:
                 kind = party_kind
                 name = found.group(1)
+                ficha = es_ficha
                 break
         if not name:
             return None
@@ -1425,7 +1430,7 @@ class QueryBuilder:
         tokens = [tok for tok in tokens if len(tok) >= 3 or tok.isdigit()]
         if not tokens:
             return None
-        return {'kind': kind, 'name': ' '.join(tokens)}
+        return {'kind': kind, 'name': ' '.join(tokens), 'ficha': ficha}
 
     @staticmethod
     def _party_reply(text: str, suggestions: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
@@ -1471,7 +1476,7 @@ class QueryBuilder:
         if re.search(r'\b(kilos?|kg|kilogramos?)\b', folded):
             return 'kilos'
         if re.search(r'\b(unidades|unidad|bultos|bulto)\b', folded) and re.search(
-            r'\b(vendid|venta|ventas|albaran|factura|compr)\b', folded
+            r'\b(vendid\w*|venta|ventas|albaran\w*|factur\w*|compr\w*)\b', folded
         ):
             return 'unidades'
         return None
@@ -1490,13 +1495,78 @@ class QueryBuilder:
         ))
 
     @staticmethod
+    def _medidas_empresa(empresa):
+        """Unidades de medida informadas en los artículos de esta empresa."""
+        try:
+            filas = QueryBuilder._leer_cantidad(
+                '''
+                SELECT LOWER(LTRIM(RTRIM(unidad_medida))) AS medida
+                FROM datia_articulos
+                WHERE empresa = %s AND NULLIF(LTRIM(RTRIM(unidad_medida)), '') IS NOT NULL
+                GROUP BY LOWER(LTRIM(RTRIM(unidad_medida)))
+                ''',
+                [int(empresa)],
+            )
+        except Exception:
+            logger.exception('QueryBuilder: no se pudieron leer las unidades de medida')
+            return []
+        return [str(fila[0]) for fila in filas or [] if fila and fila[0]]
+
+    @staticmethod
+    def _es_kilo(medida: str) -> bool:
+        from datia.services.ai.semantic_plan import _UNIDADES_KILO
+        return (medida or '') in _UNIDADES_KILO
+
+    @staticmethod
+    def _aviso_medida(medida, medidas):
+        """None si la empresa tiene la unidad pedida. Si no, un texto y las ventas siguen en euros."""
+        if medida == 'kilos':
+            if any(QueryBuilder._es_kilo(item) for item in medidas):
+                return None
+            if not medidas:
+                texto = (
+                    'La unidad de medida no está cargada en los artículos de esta empresa. '
+                    'No puedo decir los kilos. Las ventas se miden en euros.'
+                )
+            else:
+                lista = ', '.join(sorted(set(medidas)))
+                texto = (
+                    f'Esta empresa no vende en kilos. Las unidades cargadas son: {lista}. '
+                    'Las ventas se miden en euros.'
+                )
+        elif not medidas:
+            texto = (
+                'La unidad de medida no está cargada en los artículos de esta empresa. '
+                'No las llamo kilos. Las ventas se miden en euros.'
+            )
+        else:
+            return None
+        return {
+            'reply': {
+                'type': 'text',
+                'key': f'cantidad_{medida}',
+                'label': medida,
+                'vinculo': 'cantidad',
+                'text': texto,
+                'answer': texto,
+                'source': 'unidad_medida',
+            }
+        }
+
+    @staticmethod
     def _handle_cantidad(question: str, empresa, ejercicio, medida: str):
-        """Suma las unidades de las líneas. El kilo es el importe neto de la línea dividido entre el precio."""
+        """Suma unidades de la línea y las llama como dice la unidad del artículo."""
         try:
             empresa_id = int(empresa)
         except (TypeError, ValueError):
             return None
+        medidas = QueryBuilder._medidas_empresa(empresa_id)
+        aviso = QueryBuilder._aviso_medida(medida, medidas)
+        if aviso:
+            return aviso
         folded = QueryBuilder._fold_party(question or '')
+        if medida == 'kilos' and re.search(r'\b(por mes|mensual|mensuales|mes a mes)\b', folded):
+            return None
         years = re.findall(r'\b(20\d{2})\b', question or '')
         try:
             target_year = int(years[0]) if years else int(ejercicio)
@@ -1519,38 +1589,53 @@ class QueryBuilder:
                     patron = resto
             else:
                 patron = None
+        from datia.services.ai.semantic_plan import filtro_kilos
+        if medida == 'kilos':
+            filtro_unidad = filtro_kilos('A')
+            nombre = 'kilos'
+        elif len(medidas) > 1:
+            return QueryBuilder._cantidades_por_unidad(
+                empresa_id, target_year, tabla, ano, folded, patron, producto,
+            )
+        else:
+            unidad = str(medidas[0]).replace("'", '')
+            filtro_unidad = f"LOWER(LTRIM(RTRIM(A.unidad_medida))) = '{unidad}'"
+            nombre = unidad
+        mes, mes_nombre, filtro_mes = QueryBuilder._filtro_mes_cantidad(folded)
+        enlace = QueryBuilder._enlace_serie_albaran()
         pide_producto, pide_cliente = QueryBuilder._pide_corte_cantidad(folded)
         if pide_producto or pide_cliente:
             cortado = QueryBuilder._respuesta_cantidad_cortada(
-                empresa_id, target_year, medida, pide_producto, pide_cliente, folded,
+                empresa_id, target_year, nombre, pide_producto, pide_cliente, folded,
+                filtro_mes, enlace, mes_nombre, filtro_unidad,
             )
             if cortado:
                 return cortado
-        filtro = ''
+        filtro = f' AND {filtro_unidad}{filtro_mes}'
         if patron:
-            filtro = f" AND A.descripcion ILIKE '%{patron}%'"
-        join = ''
-        if patron:
-            join = ' JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo'
+            filtro += f" AND A.descripcion ILIKE '%{patron}%'"
         sql = (
-            'SELECT COALESCE(SUM(CASE WHEN L.precio <> 0 THEN L.importeneto / L.precio END), 0) AS cantidad '
-            f'FROM {tabla} L{join} '
+            'SELECT COALESCE(SUM(L.unidades), 0) AS cantidad '
+            f'FROM {tabla} L '
+            'JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo '
             f'WHERE L.codigoempresa = {empresa_id} AND L.{ano} = {target_year}{filtro}'
         )
         return {
             'key': f'cantidad_{medida}',
             'sql': ' '.join(sql.split()),
             'type': 'cantidad',
-            'label': medida,
+            'label': nombre,
             'keep_label': True,
-            'source': 'deterministic_v2',
+            'source': 'unidad_medida',
             'intent_meta': {
                 'metric': 'cantidad',
-                'unidad': medida,
+                'unidad': nombre,
                 'producto': producto or '',
                 'ejercicio': target_year,
                 'compras': compras,
+                'mes_nombre': mes_nombre or '',
             },
+            'vinculo': 'cantidad',
         }
 
     @staticmethod
@@ -1561,7 +1646,7 @@ class QueryBuilder:
 
     @staticmethod
     def _kilos_sql():
-        return 'COALESCE(SUM(CASE WHEN L.precio <> 0 THEN L.importeneto / L.precio END), 0)'
+        return 'COALESCE(SUM(L.unidades), 0)'
 
     @staticmethod
     def _numero_cantidad(valor):
@@ -1575,12 +1660,85 @@ class QueryBuilder:
             return cur.fetchall()
 
     @staticmethod
-    def _respuesta_cantidad_cortada(empresa, year, medida, pide_producto, pide_cliente, folded):
+    def _filtro_mes_cantidad(folded):
+        nombres = {
+            'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6,
+            'julio': 7, 'agosto': 8, 'septiembre': 9, 'setiembre': 9, 'octubre': 10,
+            'noviembre': 11, 'diciembre': 12,
+        }
+        hallados = re.findall(r'\b(' + '|'.join(nombres) + r')\b', folded or '')
+        if len(set(hallados)) != 1:
+            return None, '', ''
+        mes = nombres[hallados[0]]
+        from datia.services.ai.semantic_plan import SemanticPlan
+        if SemanticPlan.dialecto_actual() == 'sqlserver':
+            filtro = f' AND MONTH(L.fechaalbaran) = {int(mes)}'
+        else:
+            filtro = f' AND EXTRACT(MONTH FROM L.fechaalbaran) = {int(mes)}'
+        return mes, hallados[0], filtro
+
+    @staticmethod
+    def _enlace_serie_albaran():
+        from datia.services.ai.semantic_plan import SemanticPlan
+        if SemanticPlan.dialecto_actual() == 'sqlserver':
+            return 'AND (C.seriealbaran = L.seriealbaran OR (C.seriealbaran IS NULL AND L.seriealbaran IS NULL))'
+        return 'AND C.seriealbaran IS NOT DISTINCT FROM L.seriealbaran'
+
+    @staticmethod
+    def _cantidades_por_unidad(empresa, year, tabla, ano, folded, patron, producto):
+        """Varias unidades de medida no se suman entre sí."""
+        mes, mes_nombre, filtro_mes = QueryBuilder._filtro_mes_cantidad(folded)
+        filtro = filtro_mes
+        params = [empresa, year]
+        if patron:
+            filtro += ' AND A.descripcion ILIKE %s'
+            params.append(f'%{patron}%')
+        cuando = f'{mes_nombre} de {year}' if mes_nombre else str(year)
+        try:
+            filas = QueryBuilder._leer_cantidad(
+                f'''
+                SELECT MIN(BTRIM(A.unidad_medida)) AS medida, COALESCE(SUM(L.unidades), 0) AS cantidad
+                FROM {tabla} L
+                JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo
+                WHERE L.codigoempresa = %s AND L.{ano} = %s{filtro}
+                GROUP BY LOWER(LTRIM(RTRIM(A.unidad_medida)))
+                HAVING COALESCE(SUM(L.unidades), 0) <> 0
+                ORDER BY cantidad DESC
+                ''',
+                params,
+            )
+        except Exception:
+            logger.exception('QueryBuilder: no se pudo separar la cantidad por unidad')
+            return None
+        if not filas:
+            texto = f'En {cuando} no hay cantidades con unidad de medida.'
+        else:
+            partes = [
+                f"{fila[0]}: {QueryBuilder._numero_cantidad(fila[1])}"
+                for fila in filas
+            ]
+            de_producto = f' de {producto}' if producto else ''
+            texto = f"En {cuando} las cantidades{de_producto} van por unidad. " + '. '.join(partes) + '.'
+        return {
+            'reply': {
+                'type': 'text',
+                'key': 'cantidad_unidades',
+                'label': 'unidades',
+                'vinculo': 'cantidad',
+                'text': texto,
+                'answer': texto,
+                'source': 'unidad_medida',
+            }
+        }
+
+    @staticmethod
+    def _respuesta_cantidad_cortada(empresa, year, medida, pide_producto, pide_cliente, folded, filtro_mes='', enlace='', mes_nombre='', filtro_unidad=''):
         """El artículo o el cliente con más kilos, leído en las líneas. No es el total de la empresa."""
         orden = 'ASC' if re.search(r'\b(peor|peores|menos)\b', folded or '') and not re.search(
             r'\b(mas|mayor|mejor)\b', folded or '',
         ) else 'DESC'
         kilos = QueryBuilder._kilos_sql()
+        unidad_sql = f' AND {filtro_unidad}' if filtro_unidad else ''
         try:
             if pide_producto:
                 filas = QueryBuilder._leer_cantidad(
@@ -1591,7 +1749,7 @@ class QueryBuilder:
                     FROM datiadb_lineasalbarancliente L
                     LEFT JOIN datia_articulos A
                       ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo
-                    WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s
+                    WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s{filtro_mes}{unidad_sql}
                     GROUP BY L.codigoarticulo
                     HAVING {kilos} <> 0
                     ORDER BY kilos {orden}
@@ -1605,12 +1763,14 @@ class QueryBuilder:
                     SELECT COALESCE(NULLIF(BTRIM(MAX(C.razonsocial)), ''), C.codigocliente) AS nombre,
                            {kilos} AS kilos
                     FROM datiadb_lineasalbarancliente L
+                    JOIN datia_articulos A
+                      ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo
                     JOIN datiadb_cabeceraalbarancliente C
                       ON C.codigoempresa = L.codigoempresa
                      AND C.ejercicioalbaran = L.ejercicioalbaran
-                     AND C.seriealbaran = L.seriealbaran
+                     {enlace}
                      AND C.numeroalbaran = L.numeroalbaran
-                    WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s
+                    WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s{filtro_mes}{unidad_sql}
                     GROUP BY C.codigocliente
                     HAVING {kilos} <> 0
                     ORDER BY kilos {orden}
@@ -1635,12 +1795,14 @@ class QueryBuilder:
                         SELECT COALESCE(NULLIF(BTRIM(MAX(C.razonsocial)), ''), C.codigocliente) AS nombre,
                                {kilos} AS kilos
                         FROM datiadb_lineasalbarancliente L
+                        JOIN datia_articulos A
+                          ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo
                         JOIN datiadb_cabeceraalbarancliente C
                           ON C.codigoempresa = L.codigoempresa
                          AND C.ejercicioalbaran = L.ejercicioalbaran
-                         AND C.seriealbaran = L.seriealbaran
+                         {enlace}
                          AND C.numeroalbaran = L.numeroalbaran
-                        WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s AND L.codigoarticulo = %s
+                        WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s AND L.codigoarticulo = %s{filtro_mes}{unidad_sql}
                         GROUP BY C.codigocliente
                         HAVING {kilos} <> 0
                         ORDER BY kilos {orden}
@@ -1651,8 +1813,9 @@ class QueryBuilder:
                 except Exception:
                     logger.exception('QueryBuilder: no se pudo leer el cliente de la cantidad')
                     clientes = []
+            cuando = f'{mes_nombre} de {year}' if mes_nombre else str(year)
             texto = (
-                f"En {year} el producto con más {medida} es {nombre}, "
+                f"En {cuando} el producto con más {medida} es {nombre}, "
                 f"con {QueryBuilder._numero_cantidad(total)} {medida}."
             )
             filas_tabla = [[nombre, round(total, 2)]]
@@ -1669,7 +1832,9 @@ class QueryBuilder:
             return {
                 'reply': {
                     'type': 'report',
-                    'key': 'cantidad_producto_cliente',
+                    'key': f'cantidad_{medida}',
+                    'label': medida,
+                    'vinculo': 'cantidad',
                     'text': texto,
                     'answer': texto,
                     'source': 'lineas_albaran',
@@ -1688,14 +1853,17 @@ class QueryBuilder:
             }
         primero = str(filas[0][0] or '').strip()
         total = float(filas[0][1] or 0)
+        cuando = f'{mes_nombre} de {year}' if mes_nombre else str(year)
         texto = (
-            f"En {year} el cliente al que más se le venden {medida} es {primero}, "
+            f"En {cuando} el cliente al que más se le venden {medida} es {primero}, "
             f"con {QueryBuilder._numero_cantidad(total)} {medida}."
         )
         return {
             'reply': {
                 'type': 'report',
-                'key': 'cantidad_producto_cliente',
+                'key': f'cantidad_{medida}',
+                'label': medida,
+                'vinculo': 'cantidad',
                 'text': texto,
                 'answer': texto,
                 'source': 'lineas_albaran',
@@ -1924,14 +2092,14 @@ class QueryBuilder:
             return QueryBuilder._party_reply("No he podido consultar el catálogo de artículos.")
 
         if not articles:
-            return QueryBuilder._party_reply(f"No encuentro el artículo «{name}» en esta empresa.")
+            return QueryBuilder._party_reply(f"No encuentro stock del artículo «{name}» en esta empresa.")
         if len(articles) > 1:
             suggestions = [
                 {'label': f"{row[0]} {row[1] or ''}".strip(), 'query': f"stock del {row[0]}"}
                 for row in articles
             ]
             return QueryBuilder._party_reply(
-                "Hay varios artículos con ese nombre. Indica el código.",
+                "Hay varios artículos con ese nombre. Indica el código para consultar el stock.",
                 suggestions,
             )
 
@@ -1977,6 +2145,213 @@ class QueryBuilder:
         for almacen, units, value, _period in rows:
             lines.append(f"- {almacen}: {QueryBuilder._qty_es(units)} uds, {QueryBuilder._eur_es(value)}")
         return QueryBuilder._party_reply("\n".join(lines))
+
+    @staticmethod
+    def _ficha_en_ambos(question, empresa, ejercicio, party):
+        """El nombre no dice si es cliente o proveedor. Se prueba el cliente y, si no está, el proveedor."""
+        for kind in ('cliente', 'proveedor'):
+            intento = dict(party)
+            intento['kind'] = kind
+            resultado = QueryBuilder._handle_named_party(question, empresa, ejercicio, intento)
+            if resultado and not QueryBuilder._is_catalog_miss(resultado):
+                return resultado
+        return QueryBuilder._party_reply(
+            f"No encuentro un cliente ni un proveedor llamado «{party.get('name') or ''}» en esta empresa."
+        )
+
+    @staticmethod
+    def _fecha_hablada(valor):
+        if not valor:
+            return ''
+        meses = (
+            'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+            'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',
+        )
+        try:
+            return f'{valor.day} de {meses[valor.month - 1]} de {valor.year}'
+        except (AttributeError, IndexError):
+            return str(valor)[:10]
+
+    @staticmethod
+    def _dato_ficha(etiqueta, valor):
+        texto = str(valor or '').strip()
+        if not texto or texto in ('0', '0.0', '0.00'):
+            return ''
+        return f'{etiqueta}: {texto}'
+
+    @staticmethod
+    def _leer_ampliacion_ficha(empresa_id, code, year, kind):
+        """Maestro Sage, último albarán, conceptos y pendiente. Vacío si una lectura falla."""
+        proveedor = kind == 'proveedor'
+        maestro = 'datiadb_proveedores' if proveedor else 'datiadb_clientes'
+        codigo = 'proveedor' if proveedor else 'cliente'
+        cabecera = 'datiadb_cabeceraalbaranproveedor' if proveedor else 'datiadb_cabeceraalbarancliente'
+        lineas = 'datiadb_lineasalbaranproveedor' if proveedor else 'datiadb_lineasalbarancliente'
+        codigo_cabecera = 'id_proveedor' if proveedor else 'codigocliente'
+        tipo_efecto = 'P' if proveedor else 'C'
+        alias = 'analytics' if 'analytics' in connections.databases else 'default'
+        salida = {'maestro': None, 'ultimo': None, 'conceptos': [], 'pendiente': []}
+        enlace = QueryBuilder._enlace_serie_albaran().replace('AND ', '', 1)
+        from datia.services.ai.semantic_plan import SemanticPlan
+        tope = 'TOP 5 ' if SemanticPlan.dialecto_actual() == 'sqlserver' else ''
+        limite = '' if tope else ' LIMIT 5'
+        alta = ', fechaalta' if not proveedor else ''
+        concepto = "COALESCE(NULLIF(LTRIM(RTRIM(L.descripcionarticulo)), ''), L.codigoarticulo)"
+        consultas = (
+            (
+                'maestro',
+                f'''
+                SELECT razon_social, cifdni, cifeuropeo, domicilio, domicilio2,
+                       codigopostal, municipio, provincia, nacion, telefono, email1, formadepago{alta}
+                FROM {maestro}
+                WHERE empresa = %s AND {codigo} = %s
+                ''',
+                [empresa_id, code],
+            ),
+            (
+                'ultimo',
+                f'''
+                SELECT MAX(fechaalbaran)
+                FROM {cabecera}
+                WHERE codigoempresa = %s AND ejercicioalbaran = %s AND {codigo_cabecera} = %s
+                ''',
+                [empresa_id, year, code],
+            ),
+            (
+                'conceptos',
+                f'''
+                SELECT {tope}{concepto}, COALESCE(SUM(L.importeneto), 0)
+                FROM {lineas} L
+                JOIN {cabecera} C
+                  ON C.codigoempresa = L.codigoempresa
+                 AND C.ejercicioalbaran = L.ejercicioalbaran
+                 AND C.numeroalbaran = L.numeroalbaran
+                 AND {enlace}
+                WHERE L.codigoempresa = %s AND L.ejercicioalbaran = %s AND C.{codigo_cabecera} = %s
+                GROUP BY {concepto}
+                ORDER BY 2 DESC{limite}
+                ''',
+                [empresa_id, year, code],
+            ),
+            (
+                'pendiente',
+                '''
+                SELECT ejercicio, COUNT(*),
+                       COALESCE(SUM(importe - COALESCE(importe_cobrado, 0)), 0)
+                FROM datia_financial_cartera
+                WHERE empresa = %s AND codigo_titular = %s
+                  AND estado = 'PENDIENTE' AND tipo_efecto = %s
+                GROUP BY ejercicio
+                ORDER BY ejercicio
+                ''',
+                [empresa_id, code, tipo_efecto],
+            ),
+        )
+        for clave, sql, params in consultas:
+            try:
+                with connections[alias].cursor() as cur:
+                    cur.execute(sql, params)
+                    if clave == 'maestro':
+                        fila = cur.fetchone()
+                        if fila:
+                            claves = [
+                                'razon', 'cif', 'cif_eu', 'domicilio', 'domicilio2', 'postal',
+                                'municipio', 'provincia', 'nacion', 'telefono', 'email', 'pago',
+                            ]
+                            if not proveedor:
+                                claves.append('alta')
+                            salida['maestro'] = dict(zip(claves, fila))
+                    elif clave == 'ultimo':
+                        ultimo = cur.fetchone()
+                        salida['ultimo'] = ultimo[0] if ultimo else None
+                    elif clave == 'conceptos':
+                        salida['conceptos'] = [
+                            (str(nombre or '').strip(), float(importe or 0))
+                            for nombre, importe in cur.fetchall()
+                        ]
+                    else:
+                        salida['pendiente'] = [
+                            (int(anio), int(cuenta or 0), float(importe or 0))
+                            for anio, cuenta, importe in cur.fetchall()
+                        ]
+            except Exception:
+                logger.exception('QueryBuilder: no se pudo leer %s de la ficha', clave)
+        return salida
+
+    @staticmethod
+    def _ficha_tercero(chosen, display, verb, year, missing, empresa_id, kind):
+        activo = chosen.get('activo')
+        if activo in (True, 1, '1', 'S', 's', 'Y', 'y'):
+            estado = 'sí'
+        elif activo in (False, 0, '0', 'N', 'n'):
+            estado = 'no'
+        else:
+            estado = ''
+        extra = QueryBuilder._leer_ampliacion_ficha(empresa_id, chosen['code'], year, kind)
+        maestro = extra.get('maestro') or {}
+        lineas = [
+            f'# Datos generales de {maestro.get("razon") or display}',
+            f'Código: {chosen["code"]}',
+            f'Nombre: {display}',
+        ]
+        fiscal = (chosen.get('fiscal') or '').strip()
+        if fiscal and fiscal != display:
+            lineas.append(f'Nombre fiscal: {fiscal}')
+        for etiqueta, clave in (
+            ('CIF', 'cif'),
+            ('CIF europeo', 'cif_eu'),
+            ('Domicilio', 'domicilio'),
+            ('Domicilio 2', 'domicilio2'),
+            ('Código postal', 'postal'),
+            ('Municipio', 'municipio'),
+            ('Provincia', 'provincia'),
+            ('Nación', 'nacion'),
+            ('Teléfono', 'telefono'),
+            ('Email', 'email'),
+            ('Forma de pago', 'pago'),
+        ):
+            dato = QueryBuilder._dato_ficha(etiqueta, maestro.get(clave) or (chosen.get(clave) if clave in ('cif', 'postal') else ''))
+            if dato:
+                lineas.append(dato)
+        if maestro.get('alta'):
+            lineas.append(f'Fecha de alta: {QueryBuilder._fecha_hablada(maestro["alta"])}')
+        if estado:
+            lineas.append(f'Activo: {estado}')
+        neto = float(chosen.get('neto') or 0)
+        coste = float(chosen.get('coste') or 0)
+        ops = int(chosen.get('ops') or 0)
+        if neto == 0 and ops == 0:
+            lineas.append(f'No tiene {verb} en {year}.')
+        else:
+            documento = 'albarán' if ops == 1 else 'albaranes'
+            lineas.append(f'{verb.capitalize()} {year}: {QueryBuilder._eur_es(neto)} en {ops} {documento}.')
+            if coste:
+                margen = neto - coste
+                porcentaje = (margen / neto * 100) if neto else 0
+                porcentaje_texto = f'{porcentaje:.2f}'.replace('.', ',')
+                lineas.append(
+                    f'Coste: {QueryBuilder._eur_es(coste)}. Margen: {QueryBuilder._eur_es(margen)} ({porcentaje_texto} %).'
+                )
+        if extra.get('ultimo'):
+            lineas.append(f'Último albarán del ejercicio: {QueryBuilder._fecha_hablada(extra["ultimo"])}.')
+        conceptos = [item for item in extra.get('conceptos') or [] if item[1]]
+        if conceptos:
+            lineas.append(f'Conceptos con más importe en {year}:')
+            for nombre, importe in conceptos:
+                if len(nombre) > 90:
+                    nombre = nombre[:87].rstrip() + '…'
+                lineas.append(f'- {nombre}: {QueryBuilder._eur_es(importe)}')
+        pendiente = extra.get('pendiente') or []
+        sentido = 'pago' if kind == 'proveedor' else 'cobro'
+        if pendiente:
+            for anio, cuenta, importe in pendiente:
+                efecto = 'efecto' if cuenta == 1 else 'efectos'
+                lineas.append(
+                    f'Pendiente de {sentido} {anio}: {QueryBuilder._eur_es(importe)} en {cuenta} {efecto}.'
+                )
+        else:
+            lineas.append(f'No tiene efectos pendientes de {sentido}.')
+        return QueryBuilder._party_reply('\n'.join(lineas))
 
     @staticmethod
     def _handle_named_party(question: str, empresa, ejercicio, party: Dict[str, str]) -> Dict[str, Any]:
@@ -2030,7 +2405,8 @@ class QueryBuilder:
 
         alias = 'analytics' if 'analytics' in connections.databases else 'default'
         sql_master = (
-            f'SELECT {code_col}, nombre, COALESCE(nombre_fiscal, \'\') '
+            f'SELECT {code_col}, nombre, COALESCE(nombre_fiscal, \'\'), '
+            f'COALESCE(cif_nif, \'\'), COALESCE(cod_postal, \'\'), activo '
             f'FROM {master} WHERE empresa = %s AND ' + ' AND '.join(where) + ' LIMIT 15'
         )
         try:
@@ -2070,7 +2446,7 @@ class QueryBuilder:
 
         folded_query = party['name']
         pool = []
-        for code, nombre, fiscal in rows:
+        for code, nombre, fiscal, cif, postal, activo in rows:
             code_s = str(code)
             folded_name = QueryBuilder._fold_party(nombre)
             folded_fiscal = QueryBuilder._fold_party(fiscal)
@@ -2079,6 +2455,10 @@ class QueryBuilder:
             pool.append({
                 'code': code_s,
                 'nombre': (nombre or fiscal or code_s).strip(),
+                'fiscal': (fiscal or '').strip(),
+                'cif': (cif or '').strip(),
+                'postal': (postal or '').strip(),
+                'activo': activo,
                 'exact': exact,
                 **figures,
             })
@@ -2101,14 +2481,22 @@ class QueryBuilder:
                 label = item['nombre']
                 if item['neto'] or item['ops']:
                     label = f"{label} · {QueryBuilder._eur_es(item['neto'])}"
+                if party.get('ficha'):
+                    consulta = f"datos generales del {missing} {item['code']}"
+                else:
+                    consulta = f"{verb} al {missing} {item['code']}"
                 suggestions.append({
                     'label': label,
-                    'query': f"{verb} al {missing} {item['code']}",
+                    'query': consulta,
                 })
             text = f"Hay varios {missing_plural} que encajan con «{party['name']}». Elige uno."
             return QueryBuilder._party_reply(text, suggestions)
 
         display = chosen['nombre'].replace('<', '').replace('>', '')
+        if party.get('ficha'):
+            return QueryBuilder._ficha_tercero(
+                chosen, display, verb, target_year, missing, empresa_id, kind,
+            )
         if chosen['neto'] == 0 and chosen['ops'] == 0:
             text = f"{display} no tiene {verb} en {target_year}."
             return QueryBuilder._party_reply(text)
@@ -2510,6 +2898,138 @@ class QueryBuilder:
         salida['plan'] = plan
         return salida
 
+    _NOMBRE_GENERICO = {
+        'mejor', 'mejores', 'peor', 'peores', 'top', 'ranking', 'mayor', 'mayores',
+        'menor', 'menores', 'margen', 'coste', 'costo', 'neto', 'importe', 'total',
+        'mensual', 'mas', 'menos', 'venta', 'ventas', 'compra', 'compras',
+    }
+
+    @staticmethod
+    def _rotulo_pregunta(question: str) -> str:
+        texto = " ".join((question or "").split())
+        if not texto:
+            return "Consulta"
+        if len(texto) > 90:
+            texto = texto[:87].rstrip() + "..."
+        return texto[0].upper() + texto[1:]
+
+    @staticmethod
+    def _es_nombre_de_tercero(party) -> bool:
+        tokens = [tok for tok in (party or {}).get('name', '').split() if tok]
+        if not tokens:
+            return False
+        return any(
+            tok not in QueryBuilder._NOMBRE_GENERICO and tok not in QueryBuilder._PARTY_STOP
+            for tok in tokens
+        )
+
+    @staticmethod
+    def _poner_rotulo(resultado, question):
+        if not isinstance(resultado, dict) or resultado.get('reply'):
+            return resultado
+        resultado['label'] = QueryBuilder._rotulo_pregunta(question)
+        resultado['keep_label'] = True
+        meta = resultado.get('intent_meta') or {}
+        meta['title'] = resultado['label']
+        resultado['intent_meta'] = meta
+        return resultado
+
+    @staticmethod
+    def _ranking_explicito(question, empresa, ejercicio):
+        folded = QueryBuilder._fold_party(question)
+        if not folded or QueryBuilder._medida_pedida(question) or re.search(r'\bmargen\b', folded):
+            return None
+        if not re.search(r'\b(top|ranking|mejor|mejores|peor|peores|mayor|mayores|menos)\b', folded):
+            return None
+        if re.search(r'\bclientes?\b', folded) and not re.search(r'\b(articulos?|productos?)\b', folded):
+            entity = 'cliente'
+        elif re.search(r'\b(articulos?|productos?)\b', folded):
+            entity = 'articulo'
+        else:
+            return None
+        result = QueryBuilder._handle_ranking(question, empresa, ejercicio, entity)
+        if not result or result.get('error') or not result.get('sql'):
+            return None
+        return QueryBuilder._poner_rotulo(result, question)
+
+    @staticmethod
+    def _stock_anticipado(question, empresa, ejercicio):
+        """El stock se lee antes del mapeo. Si no, la frase pide un lado o dice que no está mapeada."""
+        stock_query = QueryBuilder._extract_stock_query(question)
+        if not stock_query:
+            return None
+        stock_result = QueryBuilder._handle_stock_query(question, empresa, ejercicio, stock_query)
+        if stock_result and (
+            QueryBuilder._contains_article_code(stock_query)
+            or not QueryBuilder._is_catalog_miss(stock_result)
+        ):
+            return stock_result
+        semantic = QueryBuilder._semantic_answer(question, empresa, ejercicio, 'articulo')
+        texto = ((semantic or {}).get('reply') or {}).get('text') or ''
+        if semantic and 'se esta preparando' not in QueryBuilder._fold_party(texto):
+            return semantic
+        return stock_result
+
+    @staticmethod
+    def _respuesta_antes_del_mapeo(question, empresa, ejercicio, limit):
+        """Deuda, ventas y compras, margen, último documento y un tercero por nombre."""
+        from datia.services.ai.open_question import OpenQuestion
+
+        plantilla = OpenQuestion.plantilla(question, empresa, ejercicio, limit)
+        if plantilla:
+            return plantilla
+        medida = QueryBuilder._medida_pedida(question)
+        if medida:
+            cantidad = QueryBuilder._handle_cantidad(question, empresa, ejercicio, medida)
+            if cantidad:
+                return cantidad
+        stock = QueryBuilder._stock_anticipado(question, empresa, ejercicio)
+        if stock:
+            return stock
+        del_dia = QueryBuilder._ventas_de_un_dia(question, empresa)
+        if del_dia:
+            return del_dia
+        party = QueryBuilder._extract_named_party(question)
+        if party and QueryBuilder._es_nombre_de_tercero(party):
+            if party.get('ficha') and party.get('kind') == 'ambos':
+                party_result = QueryBuilder._ficha_en_ambos(question, empresa, ejercicio, party)
+            else:
+                party_result = QueryBuilder._handle_named_party(question, empresa, ejercicio, party)
+            if party_result and (
+                party['kind'] != 'cliente'
+                or not QueryBuilder._is_catalog_miss(party_result)
+                or QueryBuilder._token_is_code(party['name'])
+            ):
+                return party_result
+            semantic = QueryBuilder._semantic_answer(question, empresa, ejercicio, 'cliente')
+            if semantic or party_result:
+                return semantic or party_result
+        ranking = QueryBuilder._ranking_explicito(question, empresa, ejercicio)
+        if ranking:
+            return ranking
+        folded = QueryBuilder._fold_party(question)
+        if 'margen' in folded and QueryBuilder._pide_desglose_comercial(question):
+            if re.search(r'\bclientes?\b', folded):
+                grupo = QueryBuilder._handle_grouping(question, empresa, ejercicio, 'cliente')
+            elif re.search(r'\b(articulos?|productos?)\b', folded):
+                grupo = QueryBuilder._handle_grouping(question, empresa, ejercicio, 'articulo')
+            else:
+                grupo = None
+            if grupo and grupo.get('sql'):
+                return QueryBuilder._poner_rotulo(grupo, question)
+        if re.search(r'\b(mensual|mensuales|por mes|mes a mes|evolucion|tendencia)\b', folded):
+            compras = bool(re.search(r'\b(compra|compras|proveedor|proveedores)\b', folded))
+            ventas = bool(re.search(r'\b(ventas?|facturacion|albaran)\b', folded))
+            if compras and not ventas:
+                evolucion = QueryBuilder._handle_evolution(question, empresa, ejercicio, is_purchase=True)
+            elif ventas and not compras:
+                evolucion = QueryBuilder._handle_evolution(question, empresa, ejercicio, is_purchase=False)
+            else:
+                evolucion = None
+            if evolucion and evolucion.get('sql'):
+                return QueryBuilder._poner_rotulo(evolucion, question)
+        return None
+
     @staticmethod
     def _construir_consulta(question: str, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
@@ -2547,6 +3067,21 @@ class QueryBuilder:
         if informe:
             logger.info("QueryBuilder: la frase encaja en una regla de informe")
             return informe
+
+        from datia.services.ai.open_question import OpenQuestion
+        if not OpenQuestion._es_de_negocio(QueryBuilder._fold_party(question or '')) and not QueryBuilder._extract_named_party(q_lower):
+            logger.info("QueryBuilder: la frase no es del negocio")
+            return OpenQuestion._reply(
+                'Puedo responder sobre ventas, compras, clientes, artículos, proveedores, margen, coste y stock de la empresa. '
+                'Formula la pregunta con uno de esos datos.'
+            )
+
+        anticipada = devolver(QueryBuilder._respuesta_antes_del_mapeo(
+            question, empresa, ejercicio, context.get('limit') or 10,
+        ))
+        if anticipada:
+            logger.info("QueryBuilder: la pregunta se resuelve antes del mapeo")
+            return anticipada
 
         from datia.services.ai.interprete_mapeo import consultar as consulta_de_mapeo
         from datia.services.ai.interprete_mapeo import _rechazo, senala_mapeo, _cargar

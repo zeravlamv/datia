@@ -779,7 +779,7 @@ class TestTotalsServiceJoinSerieAlbaran(unittest.TestCase):
             TotalsService().aggregate_from_datiadb_sales(empresa=1, ejercicio=2025)
 
         joined = "\n".join(fake_conn._cursor.sqls).lower()
-        self.assertIn("and l.seriealbaran = h.seriealbaran", joined)
+        self.assertIn("and l.seriealbaran is not distinct from h.seriealbaran", joined)
         self.assertIn("count(distinct (h.seriealbaran, h.numeroalbaran))", joined)
 
 class TestPDFServiceLandscape(unittest.TestCase):

@@ -70,17 +70,17 @@ CATALOG: List[CatalogIntent] = [
     CatalogIntent(
         intent_id="ventas.top_clientes",
         patterns=(
-            _p(r"\b(top|mejores|ranking|peores|peor|menores)\b.*\bclientes?\b"),
-            _p(r"\bclientes?\b.*\b(peores|peor|menores)\b"),
-            _p(r"\bmejores?\b.*\bclientes?\b.*\b(año|ano|ejercicio)\b"),
+            _p(r"\b(top|mejor(?:es)?|ranking|peor(?:es)?|menor(?:es)?)\b.*\bclientes?\b"),
+            _p(r"\bclientes?\b.*\b(peor(?:es)?|menor(?:es)?)\b"),
+            _p(r"\bmejor(?:es)?\b.*\bclientes?\b.*\b(año|ano|ejercicio)\b"),
         ),
     ),
     CatalogIntent(
         intent_id="ventas.top_productos",
         patterns=(
-            _p(r"\b(top|mejores|ranking|peores|peor|menores)\b.*\b(productos?|art[ií]culos?)\b"),
-            _p(r"\b(productos?|art[ií]culos?)\b.*\b(peores|peor|menores)\b"),
-            _p(r"\bmejores?\b.*\b(productos?|art[ií]culos?)\b.*\b(año|ano|ejercicio)\b"),
+            _p(r"\b(top|mejor(?:es)?|ranking|peor(?:es)?|menor(?:es)?)\b.*\b(productos?|art[ií]culos?)\b"),
+            _p(r"\b(productos?|art[ií]culos?)\b.*\b(peor(?:es)?|menor(?:es)?)\b"),
+            _p(r"\bmejor(?:es)?\b.*\b(productos?|art[ií]culos?)\b.*\b(año|ano|ejercicio)\b"),
         ),
     ),
     CatalogIntent(
@@ -123,9 +123,9 @@ CATALOG: List[CatalogIntent] = [
     CatalogIntent(
         intent_id="compras.top_proveedores",
         patterns=(
-            _p(r"\b(top|mejores|ranking|peores|peor|menores)\b.*\bproveedores?\b"),
-            _p(r"\bproveedores?\b.*\b(peores|peor|menores)\b"),
-            _p(r"\bmejores?\b.*\bproveedores?\b.*\b(año|ano|ejercicio)\b"),
+            _p(r"\b(top|mejor(?:es)?|ranking|peor(?:es)?|menor(?:es)?)\b.*\bproveedor(?:es)?\b"),
+            _p(r"\bproveedor(?:es)?\b.*\b(peor(?:es)?|menor(?:es)?)\b"),
+            _p(r"\bmejor(?:es)?\b.*\bproveedor(?:es)?\b.*\b(año|ano|ejercicio)\b"),
         ),
     ),
     CatalogIntent(

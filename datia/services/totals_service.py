@@ -318,7 +318,7 @@ class TotalsService:
                         JOIN {hdr_table} H
                           ON L.{emp_col} = H.{hdr_emp}
                          AND L.{year_col} = H.{hdr_year}
-                         {"AND L."+serie_col+" = H."+hdr_serie if (serie_col and hdr_serie) else ""}
+                         {"AND L."+serie_col+" IS NOT DISTINCT FROM H."+hdr_serie if (serie_col and hdr_serie) else ""}
                          AND L.{num_col} = H.{hdr_num}
                         LEFT JOIN datia_cliente dc ON dc.empresa = %s AND dc.cliente = H.{hdr_cli}
                         {join_art_l}
@@ -419,7 +419,7 @@ class TotalsService:
                         JOIN {hdr_table} H
                           ON L.{emp_col} = H.{hdr_emp}
                          AND L.{year_col} = H.{hdr_year}
-                         {"AND L."+serie_col+" = H."+hdr_serie if (serie_col and hdr_serie) else ""}
+                         {"AND L."+serie_col+" IS NOT DISTINCT FROM H."+hdr_serie if (serie_col and hdr_serie) else ""}
                          AND L.{num_col} = H.{hdr_num}
                         LEFT JOIN datia_cliente dc ON dc.empresa = %s AND dc.cliente = H.{hdr_cli}
                         {join_art_l}

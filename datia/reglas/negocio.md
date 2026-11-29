@@ -84,7 +84,7 @@ anio: frase, hilo, ejercicio
 ## Kilos y unidades por mes
 
 «Vendidos» es una venta y «comprados» es una compra. Esa decisión solo vale en esta regla, no en el resto de las frases.
-La fórmula del kilo es el importe neto dividido por el precio cuando el precio no es cero. No se usa la suma de unidades.
+La cantidad es la columna unidades de la línea. Kilos solo si la unidad del artículo es kg, kilo o kilogramo. Si la empresa no tiene esa unidad, no se inventan kilos. Si no hay ninguna unidad cargada, se dice y las ventas siguen en euros.
 Si la frase no dice el mes, el total del año lo calcula el constructor de consultas.
 «Qué clientes han comprado el producto» sigue siendo una venta al cliente, no una compra a proveedor.
 
@@ -190,4 +190,18 @@ id: calculo-python
 motor: mapeo
 cuando: la frase pide media móvil, normalizar, pronóstico, tendencia o correlación
 nota: lo calcula el módulo de cálculo, no una columna mapeada.
+:::
+
+:::regla
+id: mejores-clientes
+motor: mapeo
+cuando: la frase dice mejor cliente, mejores clientes, top clientes o ranking de clientes, y no nombra a la vez artículos, productos o proveedores, ni pide compras
+nota: es un ranking de clientes por importe neto, de mayor a menor. «Mejor cliente» es el primero. «Mejores clientes» son los diez primeros, salvo que la frase traiga un número (mejores 5, top 3). El año, si viene escrito (2026), es ese. «Del año» sin cifra usa el ejercicio seleccionado. No es un informe financiero.
+:::
+
+:::regla
+id: albaran-facturado
+motor: mapeo
+cuando: la frase habla de albaranes facturados, no facturados, sin facturar o pendientes de facturar
+nota: el estado está en StatusFacturado de la cabecera del albarán, de cliente o de proveedor. 0 es no facturado. En Sage el facturado se guarda como -1; un 1 también cuenta como facturado. No facturado, sin facturar o pendiente de facturar filtra el 0. Facturado filtra lo que no es 0.
 :::

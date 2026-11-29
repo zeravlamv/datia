@@ -312,11 +312,29 @@ def _etiqueta(corte, campos, columnas):
 
 def _limite(pregunta, tope):
     folded = _plegar(pregunta)
-    hallado = re.search(r'\b(?:top|primeros|primeras|los|las)\s+(\d{1,3})\b', folded or '')
-    try:
-        numero = int(hallado.group(1) if hallado else tope or 20)
-    except (TypeError, ValueError):
-        numero = 20
+    hallado = re.search(
+        r'\b(?:top|primeros|primeras|mejores|peores|los|las)\s+(\d{1,3})\b',
+        folded or '',
+    )
+    if not hallado:
+        hallado = re.search(
+            r'\b(\d{1,3})\s+(?:primeros|primeras|mejores|peores|top)\b',
+            folded or '',
+        )
+    if hallado:
+        try:
+            numero = int(hallado.group(1))
+        except (TypeError, ValueError):
+            numero = 20
+    elif re.search(r'\b(mejores|peores|primeros|primeras|ranking|top)\b', folded or ''):
+        numero = 10
+    elif re.search(r'\b(mejor|peor|primero|primera)\b', folded or ''):
+        numero = 1
+    else:
+        try:
+            numero = int(tope or 20)
+        except (TypeError, ValueError):
+            numero = 20
     if numero < 1:
         return 1
     if numero > 100:

@@ -66,7 +66,14 @@ FUENTES = {
 _PERIODOS = ('ejercicio', 'mes', 'dia', 'ultimo_dia', 'ultimo_documento')
 _REFERENCIAS = ('ninguna', 'hoy', 'ayer', 'anteayer', 'fecha')
 
-_KILOS = 'COALESCE(SUM(CASE WHEN L.precio <> 0 THEN L.importeneto / L.precio END), 0)'
+_KILOS = 'COALESCE(SUM(L.unidades), 0)'
+_UNIDADES_KILO = ('kg', 'kgs', 'kilo', 'kilos', 'kilogramo', 'kilogramos')
+
+
+def filtro_kilos(alias='A'):
+    """Solo artículos cuya unidad de medida es un kilo. La lista es fija, no viene de la frase."""
+    lista = ', '.join(f"'{unidad}'" for unidad in _UNIDADES_KILO)
+    return f"LOWER(LTRIM(RTRIM({alias}.unidad_medida))) IN ({lista})"
 
 METRICAS = {
     'importe': 'importe_neto_total',
@@ -200,7 +207,7 @@ class SemanticPlan:
             return None
         clientes = bool(re.search(r'\bclientes?\b', folded))
         articulos = bool(re.search(r'\b(articulos?|productos?)\b', folded))
-        proveedores = bool(re.search(r'\bproveedores?\b', folded))
+        proveedores = bool(re.search(r'\bproveedor(?:es)?\b', folded))
         if sum((clientes, articulos, proveedores)) > 1:
             return None
         ventas = bool(re.search(r'\bventas?\b', folded))
@@ -431,7 +438,7 @@ class SemanticPlan:
             select = (
                 'SELECT COALESCE(NULLIF(LTRIM(RTRIM(A.descripcion)), \'\'), L.codigoarticulo) AS label, '
                 'L.importeneto AS val, 0 AS coste, '
-                'CASE WHEN L.precio <> 0 THEN L.importeneto / L.precio ELSE 0 END AS ops '
+                'L.unidades AS ops '
                 f"FROM {fuente['tabla']} L "
                 'LEFT JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo '
                 f'WHERE L.codigoempresa = {empresa} AND L.ejercicioalbaran = {year}{filtro_texto}'
@@ -445,6 +452,7 @@ class SemanticPlan:
                 f"FROM {fuente['tabla']} L "
                 'LEFT JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo '
                 f'WHERE L.codigoempresa = {empresa} AND L.ejercicioalbaran = {year}{filtro_texto} '
+                f'AND {filtro_kilos("A")} '
                 f'GROUP BY L.codigoarticulo HAVING {_KILOS} <> 0'
             )
             return SemanticPlan._cerrar(select, f' ORDER BY val {sentido}', plan['limite'], dialecto)
@@ -453,10 +461,12 @@ class SemanticPlan:
                 'SELECT COALESCE(NULLIF(LTRIM(RTRIM(MAX(C.razonsocial))), \'\'), C.codigocliente) AS label, '
                 f'{_KILOS} AS val, 0 AS coste, COUNT(*) AS ops '
                 f"FROM {fuente['tabla']} L "
+                'JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo '
                 'JOIN datiadb_cabeceraalbarancliente C '
                 'ON C.codigoempresa = L.codigoempresa AND C.ejercicioalbaran = L.ejercicioalbaran '
                 'AND C.seriealbaran = L.seriealbaran AND C.numeroalbaran = L.numeroalbaran '
                 f'WHERE L.codigoempresa = {empresa} AND L.ejercicioalbaran = {year} '
+                f'AND {filtro_kilos("A")} '
                 f'GROUP BY C.codigocliente HAVING {_KILOS} <> 0'
             )
             return SemanticPlan._cerrar(select, f' ORDER BY val {sentido}', plan['limite'], dialecto)
@@ -464,6 +474,8 @@ class SemanticPlan:
         select = (
             f"SELECT {etiqueta} AS label, {_KILOS} AS val, 0 AS coste, COUNT(*) AS ops "
             f"FROM {fuente['tabla']} L "
-            f'WHERE L.codigoempresa = {empresa} AND L.ejercicioalbaran = {year}'
+            'JOIN datia_articulos A ON A.empresa = L.codigoempresa AND A.articulo = L.codigoarticulo '
+            f'WHERE L.codigoempresa = {empresa} AND L.ejercicioalbaran = {year} '
+            f'AND {filtro_kilos("A")}'
         )
         return SemanticPlan._cerrar(select, '', plan['limite'], dialecto)

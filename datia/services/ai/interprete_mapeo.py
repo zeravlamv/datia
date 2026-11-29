@@ -64,6 +64,11 @@ _PALABRAS_DE_FRASE = {
     'direccion', 'media', 'promedio', 'maximo', 'minimo', 'cuantos',
     'cuantas', 'numero', 'cantidad', 'durante', 'entre', 'desde', 'hasta',
     'mismo', 'mismos', 'misma', 'mismas',
+    'facturado', 'facturados', 'facturada', 'facturadas', 'facturar',
+    'pendiente', 'pendientes',
+    'mejor', 'mejores', 'peor', 'peores', 'top', 'ranking',
+    'primero', 'primeros', 'primera', 'primeras',
+    'mayor', 'mayores', 'menor', 'menores', 'ano', 'anos',
 }
 
 
@@ -133,7 +138,7 @@ def _periodos(pregunta):
 def _lado(pregunta):
     folded = _plegar(pregunta)
     cliente = bool(re.search(r'\b(clientes?|ventas?)\b', folded))
-    proveedor = bool(re.search(r'\b(proveedores?|compras?)\b', folded))
+    proveedor = bool(re.search(r'\b(proveedor(?:es)?|compras?)\b', folded))
     if proveedor and not cliente:
         return 'proveedor'
     if cliente and not proveedor:
@@ -232,8 +237,63 @@ _ROTULOS = {
 }
 
 
+def _estado_facturado(pregunta):
+    """0 si el albarán no está facturado. 'distinto' si la frase pide los facturados."""
+    folded = _plegar(pregunta)
+    if re.search(
+        r'\b(no facturad\w*|sin facturar|pendientes? de facturar|por facturar)\b',
+        folded,
+    ):
+        return '0'
+    if re.search(r'\bfacturad\w*\b', folded):
+        return 'distinto'
+    return None
+
+
+def _campo_facturado(campos, lado):
+    lado = lado or 'cliente'
+    candidatos = []
+    for campo in campos or []:
+        if _plegar(getattr(campo, 'field_name', '')) != 'statusfacturado':
+            continue
+        tabla = _plegar(getattr(campo, 'source_table', ''))
+        if 'cabecera' not in tabla or 'albaran' not in tabla:
+            continue
+        if not _tabla_ok(campo, lado):
+            continue
+        candidatos.append(campo)
+    if not candidatos:
+        return None
+    return min(candidatos, key=lambda campo: campo.id)
+
+
+def _con_facturado(plan, pregunta, campos):
+    if not plan:
+        return plan
+    estado = _estado_facturado(pregunta)
+    if not estado:
+        return plan
+    lado = _lado(pregunta) or 'cliente'
+    campo = _campo_facturado(campos, lado)
+    if campo is None:
+        return plan
+    filtros = list(plan.get('filtros') or [])
+    if any(item.get('id') == campo.id for item in filtros):
+        return plan
+    filtros.append({
+        'id': campo.id,
+        'op': '=' if estado == '0' else '<>',
+        'valor': '0',
+        'numerico': True,
+    })
+    plan['filtros'] = filtros
+    return plan
+
+
 def _pide_modelo(pregunta):
     folded = _plegar(pregunta)
+    if _estado_facturado(pregunta) == '0':
+        folded = re.sub(r'\bsin facturar\b', ' ', folded)
     return bool(re.search(
         r'\b(entre|desde|hasta|excepto|distinto|distinta|diferente|nulo|nulos|vacio|vacios|'
         r'vacia|sin|no han|no ha|mayor que|menor que|despues|antes)\b',
@@ -256,25 +316,43 @@ def _valores(pregunta):
     return encontrados
 
 
+_CONCEPTO_NUMERO = (
+    (r'clientes?', 'cliente'),
+    (r'productos?', 'articulo'),
+    (r'articulos?', 'articulo'),
+    (r'proveedor(?:es)?', 'proveedor'),
+    (r'cuentas?', 'cuenta'),
+)
+
+
+def _es_ranking(folded):
+    return bool(re.search(
+        r'\b(mejor(?:es)?|peor(?:es)?|top|ranking|primeros?|primeras?)\b',
+        folded or '',
+    ))
+
+
+def _pide_kilos(folded):
+    return bool(re.search(r'\b(kilos?|kg|kilogramos?)\b', folded or ''))
+
+
 def _grupo(pregunta):
     folded = _plegar(pregunta)
+    if _pide_kilos(folded):
+        return ''
     hallado = re.search(
-        r'\b(?:que|cuales|quienes)\s+(clientes|articulos|productos|proveedores|cuentas)\b',
+        r'\b(?:que|cuales|quienes|por)\s+('
+        + '|'.join(patron for patron, _concepto in _CONCEPTO_NUMERO)
+        + r')\b',
         folded,
     )
     if hallado:
         return _normalizar_concepto(hallado.group(1))
-    hallado = re.search(r'\bpor\s+(cliente|articulo|producto|proveedor|cuenta)s?\b', folded)
-    if hallado:
-        return _normalizar_concepto(hallado.group(1))
-    for palabra, concepto in (
-        ('clientes', 'cliente'),
-        ('productos', 'articulo'),
-        ('articulos', 'articulo'),
-        ('proveedores', 'proveedor'),
-        ('cuentas', 'cuenta'),
-    ):
-        if re.search(r'\b' + palabra + r'\b', folded):
+    for patron, concepto in _CONCEPTO_NUMERO:
+        encontrado = re.search(r'\b' + patron + r'\b', folded)
+        if not encontrado:
+            continue
+        if encontrado.group(0).endswith('s') or _es_ranking(folded):
             return concepto
     return ''
 
@@ -556,6 +634,13 @@ def _plan_lineas(pregunta, campos, lado):
     }
 
 
+def _sentido(pregunta):
+    folded = _plegar(pregunta)
+    if re.search(r'\bpeor(?:es)?\b', folded) and not re.search(r'\bmejor(?:es)?\b', folded):
+        return 'asc'
+    return 'desc'
+
+
 def plan_determinista(pregunta, campos, limite=20, lado_forzado=''):
     """Plan con columnas, cifra, corte, filtros y periodos. None si no basta."""
     if not pregunta or not campos:
@@ -573,6 +658,11 @@ def plan_determinista(pregunta, campos, limite=20, lado_forzado=''):
     explicitas = _cifras(pregunta, campos, lado)
     venta = _es_venta(pregunta)
     compra = _es_compra(pregunta)
+    if _estado_facturado(pregunta) and not venta and not compra and not grupo:
+        if lado == 'proveedor':
+            compra = True
+        else:
+            venta = True
     if agregado == 'ninguno' and not explicitas:
         columnas = _columnas_lista(pregunta, campos, grupo, lado)
         if not columnas or (grupo and len(_periodos(pregunta)) >= 2):
@@ -641,7 +731,7 @@ def plan_determinista(pregunta, campos, limite=20, lado_forzado=''):
         'campos': campos_plan,
         'filtros': filtros,
         'agrupar': agrupar,
-        'orden': {'id': cifra.id, 'sentido': 'asc' if _plegar(pregunta).find(' peor') >= 0 else 'desc'},
+        'orden': {'id': cifra.id, 'sentido': _sentido(pregunta)},
         'limite': tope,
         'forma': forma,
         'periodos': periodos,
@@ -846,7 +936,8 @@ def _condicion(alias, columna, filtro, dialecto):
         if not inicio or not fin:
             return None
         return f'{alias}.{columna} BETWEEN {inicio} AND {fin}'
-    derecho = _literal(filtro.get('valor'), numerico=operador in ('>', '<', '>=', '<='))
+    numerico = bool(filtro.get('numerico')) or operador in ('>', '<', '>=', '<=')
+    derecho = _literal(filtro.get('valor'), numerico=numerico)
     if not derecho:
         return None
     return f'{alias}.{columna} {operador} {derecho}'
@@ -1223,6 +1314,15 @@ def _pedir_plan(pregunta, campos, relaciones, limite):
     return leer_plan(texto)
 
 
+def _rotulo_pregunta(pregunta):
+    texto = " ".join((pregunta or "").split())
+    if not texto:
+        return ""
+    if len(texto) > 90:
+        texto = texto[:87].rstrip() + "..."
+    return texto[0].upper() + texto[1:]
+
+
 def _titulo(plan, campos):
     por_id = {campo.id: campo for campo in campos}
     medida = por_id[plan['campos'][0]['id']]
@@ -1382,13 +1482,34 @@ def _conceptos_nombrados(pregunta):
     return nombres
 
 
+def _variantes_de_numero(palabra):
+    """La misma palabra en singular y en plural."""
+    formas = {palabra}
+    if len(palabra) > 4 and palabra.endswith('es'):
+        formas.add(palabra[:-2])
+    if len(palabra) > 3 and palabra.endswith('s'):
+        formas.add(palabra[:-1])
+    return formas
+
+
+def _es_palabra_de_frase(palabra):
+    for forma in _variantes_de_numero(palabra):
+        if forma in _PALABRAS_DE_FRASE or forma in _ATRIBUTOS or _normalizar_concepto(forma):
+            return True
+    return False
+
+
 def _dato_no_mapeado(pregunta, campos):
     """La frase nombra un dato concreto que no está en el catálogo."""
     folded = _plegar(pregunta)
     for palabra in re.findall(r'\b(?:el|la|los|las)\s+([a-z]{4,})\b', folded):
-        if palabra in _PALABRAS_DE_FRASE or palabra in _ATRIBUTOS or _normalizar_concepto(palabra):
+        if _es_palabra_de_frase(palabra):
             continue
-        if any(_puntos_campo(campo, palabra) > 0 for campo in campos):
+        if any(
+            _puntos_campo(campo, forma) > 0
+            for campo in campos
+            for forma in _variantes_de_numero(palabra)
+        ):
             continue
         return True
     return False
@@ -1408,6 +1529,12 @@ _LADO_TEXTO = {
 
 
 def _ambiguedad_conceptos(pregunta, campos):
+    if _estado_facturado(pregunta):
+        folded = _plegar(pregunta)
+        cliente = bool(re.search(r'\b(clientes?|ventas?)\b', folded))
+        proveedor = bool(re.search(r'\b(proveedor(?:es)?|compras?)\b', folded))
+        if not (cliente and proveedor):
+            return None
     nombrados = _conceptos_nombrados(pregunta)
     if len(nombrados) == 1:
         return None
@@ -1777,20 +1904,28 @@ def _lado_kilos(pregunta, lado_forzado, lectura):
 
 
 def _sql_kilos_mes(lado, empresa, anio, dialecto):
+    from datia.services.ai.semantic_plan import filtro_kilos
     tabla = 'datiadb_lineasalbaranproveedor' if lado == 'proveedor' else 'datiadb_lineasalbarancliente'
     if dialecto == 'sqlserver':
         mes = 'MONTH(t1.fechaalbaran)'
-        precio, importe, empresa_col, ejercicio_col = 't1.precio', 't1.importeneto', 't1.codigoempresa', 't1.ejercicioalbaran'
         origen = tabla
+        articulos = 'datia_articulos'
+        empresa_col, ejercicio_col = 't1.codigoempresa', 't1.ejercicioalbaran'
+        cantidad = 'COALESCE(SUM(t1.unidades), 0)'
+        enlace = 'a.empresa = t1.codigoempresa AND a.articulo = t1.codigoarticulo'
+        unidad = filtro_kilos('a')
     else:
         mes = 'EXTRACT(MONTH FROM t1."fechaalbaran")::int'
-        precio, importe = 't1."precio"', 't1."importeneto"'
-        empresa_col, ejercicio_col = 't1."codigoempresa"', 't1."ejercicioalbaran"'
         origen = f'"{tabla}"'
-    cantidad = f'COALESCE(SUM(CASE WHEN {precio} <> 0 THEN {importe} / {precio} END), 0)'
+        articulos = '"datia_articulos"'
+        empresa_col, ejercicio_col = 't1."codigoempresa"', 't1."ejercicioalbaran"'
+        cantidad = 'COALESCE(SUM(t1."unidades"), 0)'
+        enlace = 'a."empresa" = t1."codigoempresa" AND a."articulo" = t1."codigoarticulo"'
+        unidad = filtro_kilos('a').replace('unidad_medida', '"unidad_medida"')
     return (
         f'SELECT {mes} AS mes, {cantidad} AS cantidad FROM {origen} t1 '
-        f'WHERE {empresa_col} = {int(empresa)} AND {ejercicio_col} = {int(anio)} '
+        f'JOIN {articulos} a ON {enlace} '
+        f'WHERE {empresa_col} = {int(empresa)} AND {ejercicio_col} = {int(anio)} AND {unidad} '
         f'GROUP BY {mes} ORDER BY {mes}'
     )
 
@@ -1939,6 +2074,7 @@ def _secciones_resumen(lado, year, campos, relaciones, columnas, empresa, dialec
 
 
 def _compilar_salida(plan, pregunta, campos, relaciones, columnas, empresa, ejercicio, dialecto, sondear):
+    plan = _con_facturado(plan, pregunta, campos)
     plan = _completar_forma(plan, pregunta)
     plan['_pregunta'] = pregunta
     if dialecto is None:
@@ -1976,6 +2112,14 @@ def _compilar_salida(plan, pregunta, campos, relaciones, columnas, empresa, ejer
         salida['secciones'] = _secciones_resumen(
             lado, year, campos, relaciones, columnas, empresa, dialecto, sondear,
         )
+    elif salida:
+        rotulo = _rotulo_pregunta(pregunta)
+        if rotulo:
+            salida['label'] = rotulo
+            salida['keep_label'] = True
+            meta = salida.get('intent_meta') or {}
+            meta['title'] = rotulo
+            salida['intent_meta'] = meta
     return salida
 
 
@@ -2006,7 +2150,7 @@ def _es_precio_medio(pregunta):
     folded = _plegar(pregunta)
     if not folded or _grupo(pregunta) or _valores(pregunta):
         return False
-    if re.search(r'\b(clientes|articulos|productos|proveedores)\b', folded):
+    if re.search(r'\b(clientes?|articulos?|productos?|proveedor(?:es)?)\b', folded):
         return False
     if _es_venta(pregunta) and _es_compra(pregunta):
         return False

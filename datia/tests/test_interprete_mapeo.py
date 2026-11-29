@@ -19,6 +19,7 @@ from django.test import SimpleTestCase
 from datia.services.ai.formatter import ResponseFormatter
 from datia.services.ai.interprete_mapeo import (
     _MENSAJE,
+    _dato_no_mapeado,
     compilar_plan,
     consultar,
     lectura_de_plan,
@@ -834,6 +835,171 @@ class TestTopSinConcepto(SimpleTestCase):
         texto = salida.get('answer') or salida.get('text') or ''
         self.assertIn('2024', texto)
         self.assertNotIn('2025', texto)
+
+
+class TestSingularYPlural(SimpleTestCase):
+    def _preguntar(self, frase, campos=None, relaciones=None, columnas=None, ejercicio=2026):
+        campos, relaciones, columnas = (campos, relaciones, columnas) if campos is not None else _catalogo()
+        with patch('datia.services.ai.interprete_mapeo._probar', return_value=True), \
+             patch('datia.services.security.sql_guard.SQLGuard.check_sql', return_value={'allowed': True}):
+            return consultar(
+                frase, 1, ejercicio, 20,
+                campos=campos, relaciones=relaciones, columnas=columnas,
+                pedir=lambda *_args: (_ for _ in ()).throw(AssertionError('el modelo no debía entrar')),
+                dialecto='postgres', sondear=False,
+            )
+
+    def _catalogo_articulo(self):
+        campos, relaciones, columnas = _catalogo()
+        lineas = _fuente(10, 'LineasAlbaranCliente', 'datiadb_lineasalbarancliente')
+        articulos = _fuente(60, 'Articulos', 'datiadb_articulos')
+        codigo_linea = next(campo for campo in campos if campo.id == 2)
+        codigo_articulo = next(campo for campo in campos if campo.id == 20)
+        empresa_linea = next(campo for campo in campos if campo.id == 3)
+        empresa_articulo = next(campo for campo in campos if campo.id == 22)
+        relaciones = list(relaciones) + [
+            _rel(lineas, articulos, codigo_linea, codigo_articulo),
+            _rel(lineas, articulos, empresa_linea, empresa_articulo),
+        ]
+        columnas = dict(columnas)
+        columnas[10] = set(columnas[10]) | {'importecoste'}
+        return campos, relaciones, columnas
+
+    def _catalogo_proveedor(self):
+        campos, relaciones, columnas = _catalogo()
+        cabecera = _fuente(80, 'CabeceraAlbaranProveedor', 'datiadb_cabeceraalbaranproveedor')
+        proveedores = _fuente(70, 'Proveedores', 'datiadb_proveedores')
+        neto = _campo(40, cabecera, 'ImporteNeto', 'Importe neto', 'cifra')
+        codigo_cabecera = _campo(41, cabecera, 'CodigoProveedor', 'Proveedor', 'nombre', key=True)
+        empresa_cabecera = _campo(42, cabecera, 'CodigoEmpresa', '', 'agrupador', key=True)
+        ejercicio = _campo(43, cabecera, 'EjercicioAlbaran', '', 'fecha')
+        codigo_maestro = _campo(44, proveedores, 'CodigoProveedor', 'Proveedor', 'nombre', key=True)
+        razon = _campo(45, proveedores, 'RazonSocial', 'Razon social', 'agrupador')
+        empresa_maestro = _campo(46, proveedores, 'CodigoEmpresa', 'Empresa', 'agrupador', key=True)
+        campos = list(campos) + [
+            neto, codigo_cabecera, empresa_cabecera, ejercicio,
+            codigo_maestro, razon, empresa_maestro,
+        ]
+        relaciones = list(relaciones) + [
+            _rel(cabecera, proveedores, codigo_cabecera, codigo_maestro),
+            _rel(cabecera, proveedores, empresa_cabecera, empresa_maestro),
+        ]
+        columnas = dict(columnas)
+        columnas[80] = {'importeneto', 'codigoproveedor', 'codigoempresa', 'ejercicioalbaran'}
+        columnas[70] = {'codigoproveedor', 'razon_social', 'codigoempresa'}
+        return campos, relaciones, columnas
+
+    def test_el_singular_y_el_plural_de_cliente_responden(self):
+        campos, _relaciones, _columnas = _catalogo()
+        for frase in (
+            'el mejor cliente del año',
+            'mejor cliente del año',
+            'los mejores clientes del año',
+            'mejores clientes del año',
+        ):
+            self.assertFalse(_dato_no_mapeado(frase, campos), frase)
+        uno = self._preguntar('el mejor cliente del año')
+        self.assertIn('LIMIT 1', uno['sql'])
+        self.assertIn('2026', uno['sql'])
+        self.assertIn('datiadb_cabeceraalbarancliente', uno['sql'])
+        self.assertNotIn(_MENSAJE, str(uno.get('reply') or ''))
+        varios = self._preguntar('mejores clientes del año')
+        self.assertIn('LIMIT 10', varios['sql'])
+        self.assertIn('datiadb_clientes', varios['sql'])
+        con_articulo = self._preguntar('los mejores clientes del año')
+        self.assertIn('LIMIT 10', con_articulo['sql'])
+        concreto = self._preguntar('mejores 5 clientes de 2025', ejercicio=2026)
+        self.assertIn('LIMIT 5', concreto['sql'])
+        self.assertIn('2025', concreto['sql'])
+
+    def test_el_singular_y_el_plural_de_articulo_responden(self):
+        campos, relaciones, columnas = self._catalogo_articulo()
+        for frase in ('el mejor articulo', 'los mejores articulos', 'mejor producto', 'mejores productos'):
+            self.assertFalse(_dato_no_mapeado(frase, campos), frase)
+        uno = self._preguntar('el mejor articulo del año', campos, relaciones, columnas)
+        self.assertIn('LIMIT 1', uno['sql'])
+        self.assertIn('datiadb_lineasalbarancliente', uno['sql'])
+        varios = self._preguntar('mejores productos', campos, relaciones, columnas)
+        self.assertIn('LIMIT 10', varios['sql'])
+
+    def test_el_singular_y_el_plural_de_proveedor_responden(self):
+        campos, relaciones, columnas = self._catalogo_proveedor()
+        for frase in ('el mejor proveedor', 'los mejores proveedores', 'peor proveedor', 'peores proveedores'):
+            self.assertFalse(_dato_no_mapeado(frase, campos), frase)
+        uno = self._preguntar('el mejor proveedor del año', campos, relaciones, columnas)
+        self.assertIn('LIMIT 1', uno['sql'])
+        self.assertIn('datiadb_cabeceraalbaranproveedor', uno['sql'])
+        self.assertIn('ORDER BY val DESC', uno['sql'])
+        varios = self._preguntar('mejores proveedores', campos, relaciones, columnas)
+        self.assertIn('LIMIT 10', varios['sql'])
+        peor = self._preguntar('el peor proveedor', campos, relaciones, columnas)
+        self.assertIn('LIMIT 1', peor['sql'])
+        self.assertIn('ORDER BY val ASC', peor['sql'])
+
+    def test_un_dato_que_no_es_columna_sigue_rechazado(self):
+        campos, relaciones, columnas = _catalogo()
+        self.assertTrue(_dato_no_mapeado('el invento del cliente', campos))
+        salida = self._preguntar('el invento del cliente', campos, relaciones, columnas)
+        self.assertEqual(salida['reply']['answer'], _MENSAJE)
+
+    def test_que_cliente_en_singular_agrupa_igual_que_el_plural(self):
+        campos, _relaciones, _columnas = _catalogo()
+        plural = plan_determinista('qué clientes han comprado el producto 01110', campos, 20)
+        singular = plan_determinista('qué cliente ha comprado el producto 01110', campos, 20)
+        self.assertEqual(singular['agrupar'], plural['agrupar'])
+        self.assertEqual(singular['filtros'], plural['filtros'])
+
+
+class TestAlbaranFacturado(SimpleTestCase):
+    def _catalogo(self):
+        campos, relaciones, columnas = _catalogo()
+        cabecera = _fuente(30, 'CabeceraAlbaranCliente', 'datiadb_cabeceraalbarancliente')
+        compras = _fuente(80, 'CabeceraAlbaranProveedor', 'datiadb_cabeceraalbaranproveedor')
+        campos = list(campos) + [
+            _campo(90, cabecera, 'StatusFacturado', 'Statusfacturado', 'dato'),
+            _campo(91, compras, 'StatusFacturado', 'Statusfacturado', 'dato'),
+            _campo(92, compras, 'ImporteNeto', 'Importe neto', 'cifra'),
+            _campo(93, compras, 'CodigoEmpresa', '', 'agrupador', key=True),
+            _campo(94, compras, 'EjercicioAlbaran', '', 'fecha'),
+        ]
+        columnas = dict(columnas)
+        columnas[30] = set(columnas[30]) | {'statusfacturado'}
+        columnas[80] = {'statusfacturado', 'importeneto', 'codigoempresa', 'ejercicioalbaran'}
+        return campos, relaciones, columnas
+
+    def _preguntar(self, frase):
+        campos, relaciones, columnas = self._catalogo()
+        with patch('datia.services.ai.interprete_mapeo._probar', return_value=True), \
+             patch('datia.services.security.sql_guard.SQLGuard.check_sql', return_value={'allowed': True}):
+            return consultar(
+                frase, 1, 2026, 20,
+                campos=campos, relaciones=relaciones, columnas=columnas,
+                pedir=lambda *_args: (_ for _ in ()).throw(AssertionError('el modelo no debía entrar')),
+                dialecto='postgres', sondear=False,
+            )
+
+    def test_no_facturado_filtra_el_cero(self):
+        for frase in (
+            'albaranes no facturados',
+            'albaranes sin facturar',
+            'albaranes pendientes de facturar',
+            'ventas no facturadas',
+        ):
+            salida = self._preguntar(frase)
+            self.assertIn('statusfacturado', salida['sql'], frase)
+            self.assertIn('= 0', salida['sql'], frase)
+            self.assertIn('datiadb_cabeceraalbarancliente', salida['sql'], frase)
+
+    def test_facturado_excluye_el_cero(self):
+        salida = self._preguntar('albaranes facturados')
+        self.assertIn('"statusfacturado" <> 0', salida['sql'])
+        self.assertNotIn('"statusfacturado" = 0', salida['sql'])
+
+    def test_la_compra_usa_la_cabecera_del_proveedor(self):
+        salida = self._preguntar('compras no facturadas')
+        self.assertIn('datiadb_cabeceraalbaranproveedor', salida['sql'])
+        self.assertIn('statusfacturado', salida['sql'])
+        self.assertIn('= 0', salida['sql'])
 
 
 def _clave_visible(rel):

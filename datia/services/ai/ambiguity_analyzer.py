@@ -46,7 +46,11 @@ class AmbiguityAnalyzer:
                 {'label': f'{amount} {direction} clientes', 'query': f'los {amount} {direction} clientes {year_label}'.strip()},
                 {'label': f'{amount} {direction} proveedores', 'query': f'los {amount} {direction} proveedores {year_label}'.strip()},
             ])
-        if has_ventas and has_compras and not is_ranking:
+        juntas = bool(re.search(
+            r'\b(ventas?|compras?|gastos?)\b\s+(y|e|contra|frente|vs)\s+\b(ventas?|compras?|gastos?)\b',
+            q,
+        )) or ('compar' in q and has_ventas and has_compras)
+        if has_ventas and has_compras and not is_ranking and not juntas:
             categories.append('linguistica')
             reasons.append('ventas_vs_compras')
             y = ejercicio if ejercicio else 0
