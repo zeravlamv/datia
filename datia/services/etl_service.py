@@ -37,7 +37,7 @@ class ETLService:
         # Optional fields from prompt
         'nombre_cliente': ['Nombre', 'RazonSocial', 'NombreCliente', 'Razon'],
         'base_iva': ['BaseIVA', 'CuotaIVA'],
-        'facturado': ['Facturado', 'EstadoFactura'], 
+        'facturado': ['StatusFacturado', 'Facturado', 'EstadoFactura'], 
         'cod_postal': ['CodPostal', 'CodigoPostal', 'CP', 'CodPostalEnvio', 'CPostal'],
     }
     
@@ -325,6 +325,11 @@ class ETLService:
                 cols = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
             except Exception:
                 return mapping
+            if table_name == 'AcumuladoStock' and mapping.get('periodo') not in cols:
+                for candidate in ('Periodo', 'NumeroPeriodo', 'Mes'):
+                    if candidate in cols:
+                        mapping['periodo'] = candidate
+                        break
             filtered = {k: v for k, v in mapping.items() if v in cols}
             return filtered
         except Exception:
@@ -2070,11 +2075,34 @@ class ETLService:
                                 pg_cursor.execute(f'ALTER TABLE "{postgres_table}" ADD COLUMN IF NOT EXISTS "{name}" {typ}')
                             except Exception:
                                 pass
-            # Borrado por empresa (solo filas de la empresa)
+            # Si el copiado es de un ejercicio, no borrar los demás años de la empresa.
             if empresa_pg_col and empresa_id is not None:
                 try:
                     emp_val = int(str(empresa_id).strip())
-                    pg_cursor.execute(f'DELETE FROM "{postgres_table}" WHERE "{empresa_pg_col}" = %s', [emp_val])
+                    year_pg_col = None
+                    if year_from is not None or year_to is not None:
+                        for c_pg, c_src in zip(pg_cols, sel_cols):
+                            raw_src = c_src.replace('[', '').replace(']', '')
+                            if _norm(raw_src) in (
+                                'ejercicio', 'ejercicioalbaran', 'ejerciciopedido', 'ejerciciodocumento'
+                            ) or c_pg in ('ejercicio', 'ejercicioalbaran', 'ejerciciopedido'):
+                                year_pg_col = c_pg
+                                break
+                    if year_pg_col is not None:
+                        delete_sql = f'DELETE FROM "{postgres_table}" WHERE "{empresa_pg_col}" = %s'
+                        delete_params = [emp_val]
+                        if year_from is not None:
+                            delete_sql += f' AND "{year_pg_col}" >= %s'
+                            delete_params.append(int(year_from))
+                        if year_to is not None:
+                            delete_sql += f' AND "{year_pg_col}" <= %s'
+                            delete_params.append(int(year_to))
+                        pg_cursor.execute(delete_sql, delete_params)
+                    elif year_from is None and year_to is None:
+                        pg_cursor.execute(
+                            f'DELETE FROM "{postgres_table}" WHERE "{empresa_pg_col}" = %s',
+                            [emp_val],
+                        )
                 except Exception:
                     pass
             BATCH_SIZE = 5000
@@ -2425,6 +2453,96 @@ class ETLService:
         except:
             yield send_progress("Done", 100, f"Sincronización de {empresa_id} completada.")
 
+    TABLAS_POR_EJERCICIO = (
+        'CabeceraAlbaranCliente',
+        'LineasAlbaranCliente',
+        'CabeceraPedidoCliente',
+        'LineasPedidoCliente',
+        'CabeceraAlbaranProveedor',
+        'LineasAlbaranProveedor',
+        'CabeceraPedidoProveedor',
+        'LineasPedidoProveedor',
+    )
+
+    def filas_empresa_ejercicio(self, table: str, empresa: int, ejercicio: int) -> int:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+                [table],
+            )
+            cols = {row[0] for row in cur.fetchall()}
+        if not cols:
+            return 0
+        emp_col = next((name for name in ('codigoempresa', 'empresa') if name in cols), None)
+        year_col = next(
+            (name for name in ('ejercicioalbaran', 'ejerciciopedido', 'ejercicio') if name in cols),
+            None,
+        )
+        if not emp_col or not year_col:
+            return 0
+        with connection.cursor() as cur:
+            cur.execute(
+                f'SELECT COUNT(*) FROM "{table}" WHERE "{emp_col}" = %s AND "{year_col}" = %s',
+                [int(empresa), int(ejercicio)],
+            )
+            return int(cur.fetchone()[0] or 0)
+
+    def asegurar_ejercicio(self, empresa: int, ejercicio: int) -> dict:
+        """Copia del ERP el ejercicio que aún no está en local y recalcula las pestañas."""
+        from datia.models.semantic import DataSource
+        from datia.services.totals_service import TotalsService
+
+        empresa = int(empresa)
+        ejercicio = int(ejercicio)
+        copiadas = []
+        sources = list(
+            DataSource.objects.filter(source_table__in=self.TABLAS_POR_EJERCICIO, is_active=True).order_by('id')
+        )
+        vistos = set()
+        pendientes = []
+        for source in sources:
+            if source.source_table in vistos:
+                continue
+            vistos.add(source.source_table)
+            local = source.get_local_table_name()
+            if self.filas_empresa_ejercicio(local, empresa, ejercicio) > 0:
+                continue
+            pendientes.append(source)
+        if pendientes:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            try:
+                for source in pendientes:
+                    for _step in self.materialize_dynamic_table_generator(
+                        source,
+                        cursor,
+                        empresa,
+                        fast_bulk=True,
+                        year_from=ejercicio,
+                        year_to=ejercicio,
+                    ):
+                        pass
+                    copiadas.append(source.source_table)
+            finally:
+                conn.close()
+        totals = TotalsService()
+        totals.aggregate_from_datiadb_sales(empresa, ejercicio)
+        totals.aggregate_from_datiadb_purchases(empresa, ejercicio)
+        if self.filas_empresa_ejercicio('datia_financial_acumulados', empresa, ejercicio) == 0:
+            for _step in self.sync_mssql_financial_generator(empresa, ejercicio, fast_bulk=True):
+                pass
+            copiadas.append('financiera')
+        if self.filas_empresa_ejercicio('datia_acumulados_stocks', empresa, ejercicio) == 0:
+            for _step in self.sync_mssql_stocks_generator(empresa, ejercicio, fast_bulk=True):
+                pass
+            copiadas.append('existencias')
+        if self.filas_empresa_ejercicio('datia_financial_cartera', empresa, ejercicio) == 0:
+            for _step in self.sync_mssql_cartera_generator(empresa, ejercicio):
+                pass
+            copiadas.append('cartera')
+        return {'empresa': empresa, 'ejercicio': ejercicio, 'copiadas': copiadas}
+
     def has_baseline(self, empresa: int, ejercicio: int, dominio: str) -> bool:
         from django.db import connections
         alias = 'analytics' if 'analytics' in connections.databases else 'default'
@@ -2449,7 +2567,17 @@ class ETLService:
             return False
         try:
             with connections[alias].cursor() as cur:
-                cur.execute(f"SELECT COUNT(*) FROM {table} WHERE empresa = %s AND ejercicio = %s", [empresa, ejercicio])
+                if dominio in ('ventas', 'compras'):
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE empresa = %s AND ejercicio = %s "
+                        f"AND (albaranes_count > 0 OR importe_neto_total <> 0)",
+                        [empresa, ejercicio],
+                    )
+                else:
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE empresa = %s AND ejercicio = %s",
+                        [empresa, ejercicio],
+                    )
                 cnt = cur.fetchone()[0] or 0
                 return cnt > 0
         except:

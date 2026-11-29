@@ -649,7 +649,7 @@ def get_cliente_dashboard_detail(request, empresa: int, ejercicio: int, codigo: 
                 LEFT JOIN datiadb_lineasalbarancliente L
                   ON L.codigoempresa = %s
                  AND L.ejercicioalbaran = %s
-                 AND L.seriealbaran = hdr.serie
+                 AND L.seriealbaran IS NOT DISTINCT FROM hdr.serie
                  AND L.numeroalbaran = hdr.numero
                 LEFT JOIN datia_articulos da
                   ON da.empresa = L.codigoempresa AND da.articulo = L.codigoarticulo
@@ -743,7 +743,7 @@ def get_cliente_dashboard_detail(request, empresa: int, ejercicio: int, codigo: 
                         JOIN datiadb_cabeceraalbarancliente H
                           ON L.codigoempresa = H.codigoempresa
                          AND L.ejercicioalbaran = H.ejercicioalbaran
-                         AND L.seriealbaran = H.seriealbaran
+                         AND L.seriealbaran IS NOT DISTINCT FROM H.seriealbaran
                          AND L.numeroalbaran = H.numeroalbaran
                         WHERE H.codigoempresa = %s
                           AND H.ejercicioalbaran = %s
@@ -806,7 +806,7 @@ def get_cliente_dashboard_detail(request, empresa: int, ejercicio: int, codigo: 
                 JOIN datiadb_cabeceraalbarancliente H
                   ON L.codigoempresa = H.codigoempresa
                  AND L.ejercicioalbaran = H.ejercicioalbaran
-                 AND L.seriealbaran = H.seriealbaran
+                 AND L.seriealbaran IS NOT DISTINCT FROM H.seriealbaran
                  AND L.numeroalbaran = H.numeroalbaran
                 LEFT JOIN datia_articulos da
                   ON da.empresa = L.codigoempresa AND da.articulo = L.codigoarticulo
@@ -2650,6 +2650,19 @@ def save_features(request, payload: list[dict]):
         return {"status": "saved"}
     except Exception as e:
         return {"error": str(e)}        
+
+
+@router.post("/ejercicio/asegurar")
+def asegurar_ejercicio(request, empresa: int, ejercicio: int):
+    """Trae del ERP el ejercicio elegido si todavía no está copiado en local."""
+    svc = ServiceFactory.get_etl_service()
+    try:
+        return svc.asegurar_ejercicio(empresa, ejercicio)
+    except Exception as exc:
+        msg = str(exc)
+        if "pwd=" in msg.lower() or "password" in msg.lower():
+            msg = type(exc).__name__
+        return {"empresa": empresa, "ejercicio": ejercicio, "error": msg[:300]}
 
 
 @router.post("/sync/trigger")

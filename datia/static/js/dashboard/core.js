@@ -136,6 +136,7 @@ async function init() {
     initSettings(); // Initialize Settings Logic
     loadErpConfig(); // Load ERP Config (Async)
     await loadFilters();
+    await asegurarEjercicio();
 
     // Init Favorites & Tabs
     initTabs();
@@ -1428,6 +1429,21 @@ function switchSubTab(subTabId) {
         const ev = new CustomEvent('datia:subtab-change', { detail: { subTabId } });
         document.dispatchEvent(ev);
     } catch (_) { }
+}
+
+async function asegurarEjercicio() {
+    if (!currEmpresa || !currEjercicio) return;
+    try {
+        const res = await fetch(
+            `${API}/ejercicio/asegurar?empresa=${encodeURIComponent(currEmpresa)}&ejercicio=${encodeURIComponent(currEjercicio)}`,
+            {
+                method: 'POST',
+                headers: { 'X-CSRFToken': (typeof CSRF_TOKEN !== 'undefined' ? CSRF_TOKEN : '') },
+            }
+        );
+        if (!res.ok) return;
+        await res.json();
+    } catch (e) { }
 }
 
 async function loadFilters() {

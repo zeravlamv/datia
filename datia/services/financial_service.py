@@ -3055,7 +3055,11 @@ class FinancialService:
                 return {'status': 'not_supported', 'empresa': empresa, 'ejercicio': ejercicio}
             emp_candidates = svc._empresa_candidates(empresa)
             placeholders_emp = ",".join("?" for _ in emp_candidates)
-            fact_cond = f"(C.{map_cab['facturado']} IS NULL OR C.{map_cab['facturado']} <> -1)"
+            columna_estado = map_cab['facturado']
+            if str(columna_estado).lower() == 'statusfacturado':
+                fact_cond = f'C.{columna_estado} = 0'
+            else:
+                fact_cond = f'(C.{columna_estado} IS NULL OR C.{columna_estado} <> -1)'
             sql_lines = f"""
                 SELECT COUNT(*) as cnt, SUM(L.{map_lin['neto']}) as total
                 FROM {tab_lin} L
