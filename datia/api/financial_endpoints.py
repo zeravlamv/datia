@@ -449,12 +449,12 @@ def sync_financials(request: HttpRequest, empresa: int, ejercicio: int):
     return {"status": "ok", "logs": len(msgs)}
 
 @router.get("/treasury", response=Dict[str, Any])
-def get_treasury_snapshot(request: HttpRequest, empresa: int, ejercicio: int):
+def get_treasury_snapshot(request: HttpRequest, empresa: int, ejercicio: int, corte: str = 'auto'):
     """
     Returns treasury analysis (Cash, Aging, Working Capital).
     """
     service = FinancialService()
-    return service.get_treasury_snapshot(empresa, ejercicio)
+    return service.get_treasury_snapshot(empresa, ejercicio, corte=corte or 'auto')
 
 @router.get("/treasury/receivables_breakdown", response=Dict[str, Any])
 def get_receivables_breakdown(request: HttpRequest, empresa: int, ejercicio: int, level: int = 3):
@@ -478,13 +478,23 @@ def get_receivables_breakdown_flat(request: HttpRequest, empresa: int, ejercicio
     """
     service = FinancialService()
     return service.get_receivables_breakdown_flat(empresa, ejercicio, parent)
+@router.get("/treasury/origen", response=Dict[str, Any])
+def get_treasury_origen(request: HttpRequest, empresa: int, ejercicio: int, corte: str = 'auto', clase: str = 'efectos', tipo: str = '', codigo: str = '', tramo: str = '', mes: str = '', grupo: str = '', cuenta: str = '', lado: str = '', desde: str = ''):
+    """Devuelve las piezas que suman una cifra del informe de tesorería."""
+    service = FinancialService()
+    return service.origen_tesoreria(
+        empresa, ejercicio, corte=corte or 'auto', clase=clase or 'efectos',
+        tipo=tipo or '', codigo=codigo or '', tramo=tramo or '', mes=mes or '', grupo=grupo or '',
+        cuenta=cuenta or '', lado=lado or '', desde=desde or '',
+    )
+
 @router.get("/treasury/cartera_clients_bucket", response=Dict[str, Any])
-def get_cartera_clients_bucket(request: HttpRequest, empresa: int, ejercicio: int, bucket: str):
+def get_cartera_clients_bucket(request: HttpRequest, empresa: int, ejercicio: int, bucket: str, corte: str = 'auto'):
     """
-    Returns list of clients and gross 'importe' for a given absolute bucket (0-30, 30-60, 60-90, >90).
+    Returns clients in a due-date band, using the net pending amount.
     """
     service = FinancialService()
-    return service.get_cartera_clients_bucket(empresa, ejercicio, bucket)
+    return service.get_cartera_clients_bucket(empresa, ejercicio, bucket, corte=corte or 'auto')
 
 @router.get("/treasury/cartera_importe_codes", response=Dict[str, Any])
 def get_cartera_importe_codes(request: HttpRequest, empresa: int, ejercicio: int, codes: str):

@@ -16,22 +16,35 @@ function renderMultiBar(domId, titleText, labels, values, color){
   })
   new ResizeObserver(()=>chart.resize()).observe(dom)
 }
+const TRAMOS_TESORERIA=[
+  ['vencido_>90','Vencido >90'],
+  ['vencido_61-90','Vencido 61-90'],
+  ['vencido_31-60','Vencido 31-60'],
+  ['vencido_0-30','Vencido 0-30'],
+  ['por_vencer_0-30','Por vencer 0-30'],
+  ['por_vencer_31-60','Por vencer 31-60'],
+  ['por_vencer_61-90','Por vencer 61-90'],
+  ['por_vencer_>90','Por vencer >90']
+]
+function seriesTramo(mapa){
+  const labels=[]
+  const values=[]
+  TRAMOS_TESORERIA.forEach(([clave,rotulo])=>{
+    labels.push(rotulo)
+    values.push(Number((mapa&&mapa[clave])||0))
+  })
+  return {labels,values}
+}
 function renderAgingReceivablesChart(aging){
   try{
-    const m=(aging&&aging.receivables_cartera)||{}
-    const base=['0-30','30-60','60-90','>90']
-    const labels=['Vencido']; const values=[Number((aging&&aging.receivables&&aging.receivables['overdue'])||0)]
-    base.forEach(k=>{labels.push(k);values.push(Number(m[k]||0))})
-    renderMultiBar('chart-aging-cobros','Cobros por periodo',labels,values,'#10b981')
+    const serie=seriesTramo(aging&&aging.receivables)
+    renderMultiBar('chart-aging-cobros','Cobros por vencimiento',serie.labels,serie.values,'#10b981')
   }catch(e){}
 }
 function renderAgingPayablesChart(aging){
   try{
-    const m=(aging&&aging.payables)||{}
-    const base=['overdue','0-30','30-60','60-90','>90']
-    const labels=base.map(k=>k==='overdue'?'Vencido':k)
-    const values=base.map(k=>Number(m[k]||0))
-    renderMultiBar('chart-aging-pagos','Pagos por periodo',labels,values,'#ef4444')
+    const serie=seriesTramo(aging&&aging.payables)
+    renderMultiBar('chart-aging-pagos','Pagos por vencimiento',serie.labels,serie.values,'#ef4444')
   }catch(e){}
 }
 function ensureTesoreriaPolling(){

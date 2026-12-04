@@ -2,6 +2,13 @@
 <div id="tab-actualidad-tesoreria" class="financial-theme">
     <div class="dashboard-v2-container">
         <link rel="stylesheet" href="{% static 'css/tesoreria.css' %}">
+        <div class="tesoreria-corte" style="display:flex; gap:8px; align-items:center; margin-bottom:12px;">
+            <span style="font-size:0.8rem; opacity:0.8;">Vencimientos</span>
+            <button type="button" class="kpi-detail-chip" id="corte-cierre">A cierre del ejercicio</button>
+            <button type="button" class="kpi-detail-chip" id="corte-hoy">A hoy</button>
+            <span id="corte-fecha" style="font-size:0.8rem; opacity:0.8;"></span>
+            <button type="button" class="kpi-detail-chip" id="btn-informe-tesoreria">Informe</button>
+        </div>
         <!-- KPI GRID (4x2) -->
         <div class="fin-grid-container" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 20px;">
             <!-- Row 1 -->
@@ -12,38 +19,40 @@
                     <span id="warn-pendiente-cobro" class="kpi-warn-chip">Descuadre</span>
                 </div>
                 <div class="fin-kpi-val" id="kpi-pendiente-cobro">-- €</div>
-                <div class="fin-kpi-desc">Total clientes pendientes</div>
+                <div class="fin-kpi-desc">Pendiente neto de la cartera</div>
                 <div class="fin-kpi-extra" id="extra-pendiente-cobro">Calculando…</div>
             </div>
             <div class="fin-kpi-card fin-bg-red">
                 <div class="fin-kpi-title">Periodos de cobro</div>
                 <div class="fin-kpi-val" id="kpi-impagados">--</div>
-                <div class="fin-kpi-desc">Distribución 30 / 60 / 90 / >90</div>
+                <div class="fin-kpi-desc">Vencido más de 90 días</div>
                 <div class="fin-kpi-extra" id="extra-impagados">Calculando…</div>
             </div>
             <div class="fin-kpi-card fin-bg-lightblue">
                 <div class="fin-kpi-title">Días de cobro</div>
                 <div class="fin-kpi-val" id="kpi-dias-cobro">-- días</div>
-                <div class="fin-kpi-desc">DSO Estimado</div>
+                <div class="fin-kpi-desc">Pendiente de cobro / ventas × 365</div>
                 <div class="fin-kpi-extra" id="extra-dias-cobro">Calculando…</div>
             </div>
             <div class="fin-kpi-card fin-bg-orange">
                 <div class="fin-kpi-title">Pendiente de pago <span id="warn-pendiente-pago" class="kpi-warn-chip">Descuadre</span></div>
                 <div class="fin-kpi-val" id="kpi-pendiente-pago">-- €</div>
-                <div class="fin-kpi-desc">Total proveedores</div>
+                <div class="fin-kpi-desc">Pendiente neto de la cartera</div>
                 <div class="fin-kpi-extra" id="extra-pendiente-pago">Calculando…</div>
             </div>
 
             <!-- Row 2 -->
             <div class="fin-kpi-card fin-bg-green">
-                <div class="fin-kpi-title">Ratio de cobro</div>
+                <div class="fin-kpi-title">Días de pago</div>
                 <div class="fin-kpi-val" id="kpi-ratio-cobro">-- días</div>
-                <div class="fin-kpi-desc">Días promedio cobro</div>
+                <div class="fin-kpi-desc">Pendiente de pago / compras × 365</div>
+                <div class="fin-kpi-extra" id="extra-dias-pago">Calculando…</div>
             </div>
             <div class="fin-kpi-card fin-bg-green">
-                <div class="fin-kpi-title">Ratio de pago</div>
-                <div class="fin-kpi-val" id="kpi-ratio-pago">-- días</div>
-                <div class="fin-kpi-desc">Días promedio pago</div>
+                <div class="fin-kpi-title">Saldos contables</div>
+                <div class="fin-kpi-val" id="kpi-ratio-pago">--</div>
+                <div class="fin-kpi-desc">Clientes grupo 43</div>
+                <div class="fin-kpi-extra" id="extra-saldo-proveedores">Proveedores: —</div>
             </div>
             <div class="fin-kpi-card fin-bg-orange-dark">
                 <div class="fin-kpi-title">Ratio de tesorería</div>
@@ -87,17 +96,19 @@
         <div class="fin-grid-container" style="display:grid; grid-template-columns: repeat(3, 1fr); gap: 20px;">
             <!-- Clientes -->
             <div class="fin-card-simple">
-                <div class="fin-card-header">{% trans "Saldos Clientes" %}</div>
+                <div class="fin-card-header">{% trans "Mayor pendiente de cobro" %}</div>
+                <div id="nota-clientes" class="fin-kpi-desc" style="padding: 0 12px 4px;"></div>
                 <div id="chart-tesoreria-clientes" style="width:100%; height:250px;"></div>
             </div>
             <!-- Proveedores -->
             <div class="fin-card-simple">
-                <div class="fin-card-header">{% trans "Saldo Proveedores" %}</div>
+                <div class="fin-card-header">{% trans "Mayor pendiente de pago" %}</div>
+                <div id="nota-proveedores" class="fin-kpi-desc" style="padding: 0 12px 4px;"></div>
                 <div id="chart-tesoreria-proveedores" style="width:100%; height:250px;"></div>
             </div>
             <!-- Bancos -->
             <div class="fin-card-simple">
-                <div class="fin-card-header">{% trans "Saldos Bancos" %}</div>
+                <div class="fin-card-header">{% trans "Cuentas del grupo 57" %}</div>
                 <div id="chart-tesoreria-bancos" style="width:100%; height:250px;"></div>
             </div>
         </div>
@@ -112,7 +123,7 @@
 
         <!-- ROW 4: Forecast -->
         <div class="fin-card-simple" style="margin-top: 20px;">
-            <div class="fin-card-header">{% trans "Previsión de Flujo de Caja (6 Meses)" %}</div>
+            <div class="fin-card-header" id="tes-forecast-titulo">{% trans "Previsión de Flujo de Caja (6 Meses)" %}</div>
             <div id="tes-chart-forecast" style="width:100%; height:300px;"></div>
         </div>
 
@@ -175,5 +186,239 @@
     .fin-bg-red-dark {
         background-color: #dc2626;
     }
+
+    .fin-modal.informe-tesoreria-modal,
+    .fin-modal.informe-tesoreria-modal .fin-modal-header,
+    .fin-modal.informe-tesoreria-modal .fin-modal-body {
+        background: #18181b;
+        color: #e4e4e7;
+    }
+
+    .informe-kpi-grupo {
+        margin: 2px 0 6px;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: #a1a1aa;
+    }
+
+    .informe-cifras {
+        display: grid;
+        gap: 10px;
+        margin-bottom: 14px;
+    }
+
+    .informe-cifras-clave {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .informe-cifras-resto {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin-bottom: 18px;
+    }
+
+    @media (max-width: 980px) {
+        .informe-cifras-clave,
+        .informe-cifras-resto {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+
+    .informe-apartado {
+        margin: 0 0 14px;
+    }
+
+    .informe-apartado-titulo {
+        margin: 0 0 6px;
+        font-size: 0.95rem;
+        font-weight: 700;
+        color: #fafafa;
+    }
+
+    .informe-frase {
+        margin: 0 0 8px;
+        line-height: 1.45;
+    }
+
+    .informe-dos-tablas {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        gap: 16px;
+    }
+
+    .informe-tabla {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 0 0 10px;
+        font-size: 0.86rem;
+    }
+
+    .informe-tabla th,
+    .informe-tabla td {
+        padding: 6px 8px;
+        border-bottom: 1px solid #3f3f46;
+        text-align: left;
+        color: #e4e4e7;
+    }
+
+    .informe-tabla th {
+        color: #a1a1aa;
+        font-size: 0.75rem;
+        font-weight: 600;
+    }
+
+    .informe-tabla td:not(:first-child),
+    .informe-tabla th:not(:first-child) {
+        text-align: right;
+        white-space: nowrap;
+    }
+
+    .informe-fila-alerta td {
+        background: #3f1d1d;
+        color: #fecaca;
+        font-weight: 700;
+    }
+
+    .informe-fila-aviso td {
+        background: #3b2a14;
+        color: #fde68a;
+        font-weight: 700;
+    }
+
+    .informe-fila-caja td {
+        background: #14332a;
+        color: #a7f3d0;
+        font-weight: 700;
+    }
+
+    .informe-fila-cobro td {
+        background: #172554;
+        color: #bfdbfe;
+        font-weight: 700;
+    }
+
+    .informe-lectura {
+        margin: 0 0 12px;
+        padding: 10px 12px;
+        border-left: 4px solid #f59e0b;
+        border-radius: 8px;
+        background: #3b2a14;
+        color: #fde68a;
+        line-height: 1.45;
+    }
+
+    .informe-cifras-clave .informe-cifra-val {
+        font-size: 1.65rem;
+    }
+
+    .informe-cifras-resto .informe-cifra {
+        min-height: 78px;
+    }
+
+    .informe-cifras-resto .informe-cifra-val {
+        font-size: 1.15rem;
+    }
+
+    .informe-cifra {
+        min-width: 0;
+        min-height: 96px;
+        background: #27272a;
+        border: 1px solid #3f3f46;
+        border-left: 4px solid #52525b;
+        border-radius: 8px;
+        padding: 12px 14px;
+    }
+
+    .informe-cifra-alerta {
+        background: #3f1d1d;
+        border-color: #7f1d1d;
+        border-left-color: #ef4444;
+    }
+
+    .informe-cifra-aviso {
+        background: #3b2a14;
+        border-color: #78350f;
+        border-left-color: #f59e0b;
+    }
+
+    .informe-cifra-caja {
+        background: #14332a;
+        border-color: #14532d;
+        border-left-color: #10b981;
+    }
+
+    .informe-cifra-cobro {
+        background: #172554;
+        border-color: #1e3a8a;
+        border-left-color: #3b82f6;
+    }
+
+    .informe-cifra-alerta .informe-cifra-val { color: #fecaca; }
+    .informe-cifra-aviso .informe-cifra-val { color: #fde68a; }
+    .informe-cifra-caja .informe-cifra-val { color: #a7f3d0; }
+    .informe-cifra-cobro .informe-cifra-val { color: #bfdbfe; }
+
+    .informe-cifra-importante {
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+    }
+
+    .informe-cifra-val {
+        font-size: 1.35rem;
+        font-weight: 700;
+        line-height: 1.15;
+        color: #fafafa;
+        white-space: nowrap;
+    }
+
+    .informe-cifra-titulo {
+        margin-top: 6px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        line-height: 1.25;
+        color: #f4f4f5;
+    }
+
+    .informe-cifra-det {
+        margin-top: 2px;
+        font-size: 0.75rem;
+        line-height: 1.3;
+        color: #d4d4d8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .fin-modal.informe-tesoreria-modal strong {
+        color: #fafafa;
+    }
+
+    .informe-importe {
+        background: none;
+        border: none;
+        padding: 0;
+        margin: 0;
+        color: inherit;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+    }
+
+    .informe-origen-modal {
+        max-width: 760px;
+    }
+
+    .informe-origen-importe {
+        font-size: 1.6rem;
+        font-weight: 700;
+        margin: 0 0 8px;
+    }
+
+    .informe-origen-aviso {
+        color: #fbbf24;
+        font-size: 0.85rem;
+    }
 </style>
-<script src="{% static 'js/dashboard/tesoreria_aging.js' %}"></script>
+<script src="{% static 'js/dashboard/tesoreria_aging.js' %}?v={{ cache_bust|default:'2' }}"></script>

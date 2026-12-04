@@ -1833,138 +1833,226 @@ class FinancialService:
         except Exception as e:
             yield {'status': 'error', 'message': str(e)}
 
-    def get_treasury_snapshot(self, empresa: int, ejercicio: int) -> Dict[str, Any]:
+    _TRAMOS_CARTERA = (
+        'vencido_>90', 'vencido_61-90', 'vencido_31-60', 'vencido_0-30',
+        'por_vencer_0-30', 'por_vencer_31-60', 'por_vencer_61-90', 'por_vencer_>90',
+    )
+
+    def _fecha_corte_tesoreria(self, ejercicio: int, corte: str = 'auto'):
+        from datetime import date
+        hoy = date.today()
+        pedido = (corte or 'auto').strip().lower()
+        if pedido == 'hoy':
+            return hoy, 'hoy'
+        if pedido == 'cierre':
+            return date(int(ejercicio), 12, 31), 'cierre'
+        if int(ejercicio) < hoy.year:
+            return date(int(ejercicio), 12, 31), 'cierre'
+        return hoy, 'hoy'
+
+    def _tramo_cartera(self, vto, corte):
+        if not vto:
+            return 'vencido_>90'
+        delta = (vto - corte).days
+        if delta < 0:
+            lado = 'vencido'
+            distancia = abs(delta)
+        else:
+            lado = 'por_vencer'
+            distancia = delta
+        if distancia <= 30:
+            banda = '0-30'
+        elif distancia <= 60:
+            banda = '31-60'
+        elif distancia <= 90:
+            banda = '61-90'
+        else:
+            banda = '>90'
+        return f'{lado}_{banda}'
+
+    def _suma_saldo_cuentas(self, empresa, ejercicio, prefixes):
+        from django.db.models import Q, Sum
+        consulta = Q()
+        for patron in prefixes:
+            consulta |= Q(cuenta__startswith=patron.replace('%', ''))
+        total = DatiaAcumuladosConta.objects.filter(
+            consulta, empresa=empresa, ejercicio=ejercicio, periodo__lte=12,
+        ).aggregate(t=Sum('saldo')).get('t')
+        return float(total or 0)
+
+    def get_treasury_snapshot(self, empresa: int, ejercicio: int, corte: str = 'auto') -> Dict[str, Any]:
         """
         Snapshot of Treasury: Cash, Receivables, Payables, Aging.
         Includes Top Clients/Suppliers/Banks for Dashboard.
         """
-        from datetime import date, timedelta
-        from django.db.models import Sum
-
         # 1. Cash (Group 57)
         cash_balance = self._get_saldo_pattern(empresa, ejercicio, ['57%'])
 
-        # 2. Receivables & Payables Total (Accounting)
-        # Receivables: 43 (Clientes)
-        # Payables: 40 (Proveedores), 41 (Acreedores)
-        receivables_total = self._get_saldo_pattern(empresa, ejercicio, ['43%'])
-        payables_total = abs(self._get_saldo_pattern(empresa, ejercicio, ['40%', '41%']))
+        # 2. Saldos contables. La cifra de la tarjeta es el pendiente neto de la cartera.
+        saldo_clientes = self._get_saldo_pattern(empresa, ejercicio, ['43%'])
+        saldo_proveedores = abs(self._get_saldo_pattern(empresa, ejercicio, ['40%', '41%']))
+        try:
+            detalle_clientes = self._suma_saldo_cuentas(empresa, ejercicio, ['43%'])
+            descuadre_cobro = abs(float(saldo_clientes) - detalle_clientes) > 0.5
+        except Exception:
+            descuadre_cobro = False
+        try:
+            detalle_proveedores = abs(self._suma_saldo_cuentas(empresa, ejercicio, ['40%', '41%']))
+            descuadre_pago = abs(float(saldo_proveedores) - detalle_proveedores) > 0.5
+        except Exception:
+            descuadre_pago = False
 
-        # 3. Aging Analysis & Top Lists
-        today = date.today()
-        
+        # 3. Pendiente neto de la cartera, partido por vencimiento respecto al corte.
+        fecha_corte, corte_usado = self._fecha_corte_tesoreria(ejercicio, corte)
+        vacio = {clave: 0.0 for clave in self._TRAMOS_CARTERA}
+        aging_receivables = dict(vacio)
+        aging_payables = dict(vacio)
+
         cartera_qs = DatiaCarteraEfectos.objects.filter(
             empresa=empresa, ejercicio=ejercicio
         ).exclude(estado__in=['COBRADO', 'PAGADO', 'LIQUIDADO', 'ANULADO'])
-        
-        # Buckets and Top Lists
-        aging_receivables = {'overdue': 0.0, '0-30': 0.0, '30-60': 0.0, '60-90': 0.0, '>90': 0.0}
-        aging_receivables_overdue = {'0-30': 0.0, '30-60': 0.0, '60-90': 0.0, '>90': 0.0}
-        aging_receivables_cartera = {'0-30': 0.0, '30-60': 0.0, '60-90': 0.0, '>90': 0.0}
-        aging_payables = {'overdue': 0.0, '0-30': 0.0, '30-60': 0.0, '60-90': 0.0, '>90': 0.0}
-        
-        clients_debt = {} # Code -> Amount
-        suppliers_debt = {} # Code -> Amount
+
+        clients_debt = {}
+        suppliers_debt = {}
+        clients_count = {}
+        suppliers_count = {}
+        importe_cobros = 0.0
+        importe_pagos = 0.0
+        peso_cobro = 0.0
+        base_cobro = 0.0
+        peso_pago = 0.0
+        base_pago = 0.0
+        efectos_cobro = 0
+        efectos_pago = 0
 
         rows = cartera_qs.values('fecha_vencimiento', 'importe', 'importe_cobrado', 'tipo_efecto', 'codigo_titular')
-        
-        has_cartera = False
         for r in rows:
-            has_cartera = True
             imp = float(r['importe'] or 0) - float(r['importe_cobrado'] or 0)
-            if imp <= 0.01: continue
-            
-            # Aging
+            if imp <= 0.01:
+                continue
             vto = r['fecha_vencimiento']
-            if not vto: 
-                bucket = '>90'
-                late_bucket = '>90'
-            else:
-                delta = (vto - today).days
-                if delta < 0:
-                    late = abs(delta)
-                    bucket = 'overdue'
-                    if late <= 30: late_bucket = '0-30'
-                    elif late <= 60: late_bucket = '30-60'
-                    elif late <= 90: late_bucket = '60-90'
-                    else: late_bucket = '>90'
-                elif delta <= 30:
-                    bucket = '0-30'
-                    late_bucket = None
-                elif delta <= 60:
-                    bucket = '30-60'
-                    late_bucket = None
-                elif delta <= 90:
-                    bucket = '60-90'
-                    late_bucket = None
-                else:
-                    bucket = '>90'
-                    late_bucket = None
-            
+            tramo = self._tramo_cartera(vto, fecha_corte)
             titular = r['codigo_titular']
-            
-            if r['tipo_efecto'] == 'C': 
-                aging_receivables[bucket] += imp
-                if late_bucket:
-                    aging_receivables_overdue[late_bucket] += imp
-                imp_gross = float(r['importe'] or 0.0)
-                if not vto:
-                    abs_bucket = '>90'
-                else:
-                    ad = abs((vto - today).days)
-                    if ad <= 30: abs_bucket = '0-30'
-                    elif ad <= 60: abs_bucket = '30-60'
-                    elif ad <= 90: abs_bucket = '60-90'
-                    else: abs_bucket = '>90'
-                aging_receivables_cartera[abs_bucket] += imp_gross
-                # Top Clients
+            if vto:
+                dias = (vto - fecha_corte).days * imp
+            else:
+                dias = None
+            if r['tipo_efecto'] == 'C':
+                aging_receivables[tramo] += imp
+                importe_cobros += imp
+                efectos_cobro += 1
+                if dias is not None:
+                    peso_cobro += dias
+                    base_cobro += imp
                 if titular:
                     clients_debt[titular] = clients_debt.get(titular, 0.0) + imp
-            else: 
-                aging_payables[bucket] += imp
-                # Top Suppliers
+                    clients_count[titular] = clients_count.get(titular, 0) + 1
+            else:
+                aging_payables[tramo] += imp
+                importe_pagos += imp
+                efectos_pago += 1
+                if dias is not None:
+                    peso_pago += dias
+                    base_pago += imp
                 if titular:
                     suppliers_debt[titular] = suppliers_debt.get(titular, 0.0) + imp
-        
-        # Importes agregados (suma de campo Importe) para cards
-        try:
-            total_importe = float(cartera_qs.aggregate(total=Sum('importe')).get('total') or 0.0)
-        except Exception:
-            total_importe = 0.0
-        try:
-            importe_cobros = float(cartera_qs.filter(tipo_efecto='C').aggregate(total=Sum('importe')).get('total') or 0.0)
-        except Exception:
-            importe_cobros = 0.0
-        try:
-            importe_pagos = float(cartera_qs.filter(tipo_efecto='P').aggregate(total=Sum('importe')).get('total') or 0.0)
-        except Exception:
-            importe_pagos = 0.0
-        try:
-            overdue_cut = today - timedelta(days=90)
-            importe_overdue_90 = float(
-                cartera_qs.filter(tipo_efecto='C', fecha_vencimiento__lt=overdue_cut).aggregate(total=Sum('importe')).get('total') or 0.0
-            )
-        except Exception:
-            importe_overdue_90 = 0.0
+                    suppliers_count[titular] = suppliers_count.get(titular, 0) + 1
+
+        def _retraso(peso, base):
+            if base <= 0.01:
+                return None
+            return round(-(peso / base), 1)
+
+        retraso_cobro = _retraso(peso_cobro, base_cobro)
+        retraso_pago = _retraso(peso_pago, base_pago)
+
+        total_importe = importe_cobros + importe_pagos
+        importe_overdue_90 = aging_receivables['vencido_>90']
 
         # Helper for Top N Names
-        def get_top_n(debt_dict, n=10):
+        def get_top_n(debt_dict, counts, n=10):
             sorted_items = sorted(debt_dict.items(), key=lambda x: x[1], reverse=True)[:n]
-            # Fetch names
             codes = [x[0] for x in sorted_items]
             names = {}
             if codes:
                 plans = DatiaPlanCuentas.objects.filter(empresa=empresa, ejercicio=ejercicio, codigo__in=codes)
                 for p in plans:
                     names[p.codigo] = p.descripcion
-            
             result = []
             for code, amt in sorted_items:
-                result.append({'name': names.get(code, code), 'value': round(amt, 2), 'code': code})
+                nombre = (names.get(code) or '').strip()
+                result.append({
+                    'name': nombre or code,
+                    'value': round(amt, 2),
+                    'code': code,
+                    'efectos': int(counts.get(code, 0)),
+                    'sin_nombre': not nombre,
+                })
             return result
 
-        top_clients = get_top_n(clients_debt)
-        top_suppliers = get_top_n(suppliers_debt)
+        top_clients = get_top_n(clients_debt, clients_count)
+        top_suppliers = get_top_n(suppliers_debt, suppliers_count)
+
+        def _concentracion(lista, total):
+            cinco = lista[:5]
+            suma = sum(item['value'] for item in cinco)
+            mayor = cinco[0] if cinco else {}
+            return {
+                'pct_cinco': round((suma / total) * 100, 1) if total else 0.0,
+                'mayor': mayor.get('name') or '',
+                'mayor_importe': mayor.get('value') or 0,
+            }
+
+        concentracion_clientes = _concentracion(top_clients, importe_cobros)
+        concentracion_proveedores = _concentracion(top_suppliers, importe_pagos)
+
+        def _brechas(deuda, prefijos, lado):
+            from django.db.models import Q, Sum
+            consulta = Q()
+            for prefijo in prefijos:
+                consulta |= Q(cuenta__startswith=prefijo)
+            filas_conta = DatiaAcumuladosConta.objects.filter(
+                consulta, empresa=empresa, ejercicio=ejercicio, periodo__lte=12
+            ).values('cuenta').annotate(d=Sum('debe'), h=Sum('haber'))
+            libros = {}
+            for fila in filas_conta:
+                codigo = str(fila['cuenta'] or '')
+                if not codigo:
+                    continue
+                if lado == 'cobro':
+                    libros[codigo] = float(fila['d'] or 0) - float(fila['h'] or 0)
+                else:
+                    libros[codigo] = float(fila['h'] or 0) - float(fila['d'] or 0)
+            candidatos = []
+            for codigo in set(libros) | set(deuda):
+                contable = round(libros.get(codigo, 0.0), 2)
+                cartera_cta = round(float(deuda.get(codigo, 0.0)), 2)
+                brecha = round(contable - cartera_cta, 2)
+                if abs(brecha) <= 1:
+                    continue
+                candidatos.append((codigo, contable, cartera_cta, brecha))
+            candidatos.sort(key=lambda item: abs(item[3]), reverse=True)
+            candidatos = candidatos[:8]
+            nombres = {}
+            codigos = [item[0] for item in candidatos]
+            if codigos:
+                for plan in DatiaPlanCuentas.objects.filter(empresa=empresa, ejercicio=ejercicio, codigo__in=codigos):
+                    nombres[plan.codigo] = (plan.descripcion or '').strip()
+            salida = []
+            for codigo, contable, cartera_cta, brecha in candidatos:
+                nombre = nombres.get(codigo) or ''
+                salida.append({
+                    'code': codigo,
+                    'name': nombre or codigo,
+                    'sin_nombre': not nombre,
+                    'contable': contable,
+                    'cartera': cartera_cta,
+                    'brecha': brecha,
+                })
+            return salida
+
+        brecha_clientes = _brechas(clients_debt, ['43'], 'cobro')
+        brecha_proveedores = _brechas(suppliers_debt, ['40', '41'], 'pago')
 
         # 4. Working Capital & Ratios
         # Need Sales (Ingresos) and Purchases (Gastos) for DSO/DPO
@@ -1974,18 +2062,22 @@ class FinancialService:
         ingresos_anuales = float(abs(self._get_saldo_grupo(empresa, ejercicio, '7')))
         gastos_anuales = float(self._get_saldo_grupo(empresa, ejercicio, '6'))
         
-        # DSO = (Receivables / Annual Sales) * 365
-        dso = (receivables_total / ingresos_anuales * 365) if ingresos_anuales > 0 else 0.0
-        
-        # DPO = (Payables / Annual Purchases) * 365 
-        dpo = (payables_total / gastos_anuales * 365) if gastos_anuales > 0 else 0.0
- 
-        ac = self._get_saldo_pattern(empresa, ejercicio, ['3%', '43%', '57%'])
-        pc = abs(self._get_saldo_pattern(empresa, ejercicio, ['40%', '41%', '52%']))
+        # Plazo sobre el pendiente de la cartera, no sobre el saldo contable.
+        dso = (importe_cobros / ingresos_anuales * 365) if ingresos_anuales > 0 else None
+        dpo = (importe_pagos / gastos_anuales * 365) if gastos_anuales > 0 else None
+
+        ac = self._get_saldo_pattern(empresa, ejercicio, self._get_balance_prefixes('activo_corriente'))
+        pc_raw = self._get_saldo_pattern(empresa, ejercicio, self._get_balance_prefixes('pasivo_corriente'))
+        pc = abs(pc_raw)
+        pasivo = abs(self._get_saldo_pattern(empresa, ejercicio, self._get_balance_prefixes('pasivo')))
+        patrimonio = abs(self._get_saldo_pattern(empresa, ejercicio, self._get_balance_prefixes('patrimonio')))
         working_capital = ac - pc
-        
+        liquidez = (ac / pc) if pc > 0.5 else None
+        endeudamiento = (pasivo / patrimonio) if patrimonio > 0.5 else None
+
+        from django.db.models import Sum
         banks_rows = DatiaAcumuladosConta.objects.filter(
-            empresa=empresa, ejercicio=ejercicio, periodo__lte=12, cuenta__startswith='572'
+            empresa=empresa, ejercicio=ejercicio, periodo__lte=12, cuenta__startswith='57'
         ).values('cuenta').annotate(d=Sum('debe'), h=Sum('haber'))
         
         banks_items = []
@@ -2008,38 +2100,58 @@ class FinancialService:
             'kpis': {
                 'cash': float(cash_balance),
                 'working_capital': float(working_capital),
-                'receivables': float(receivables_total),
-                'payables': float(payables_total),
-                'unpaid_receivables': float(aging_receivables['overdue']),
-                'dso': round(float(dso), 2),
-                'dpo': round(float(dpo), 2),
+                'receivables': round(float(importe_cobros), 2),
+                'payables': round(float(importe_pagos), 2),
+                'saldo_clientes': round(float(saldo_clientes), 2),
+                'saldo_proveedores': round(float(saldo_proveedores), 2),
+                'descuadre_cobro': bool(descuadre_cobro),
+                'descuadre_pago': bool(descuadre_pago),
+                'unpaid_receivables': round(float(importe_overdue_90), 2),
+                'dso': None if dso is None else round(float(dso), 2),
+                'dpo': None if dpo is None else round(float(dpo), 2),
+                'retraso_cobro': retraso_cobro,
+                'retraso_pago': retraso_pago,
+                'efectos_cobro': efectos_cobro,
+                'efectos_pago': efectos_pago,
+                'liquidez': None if liquidez is None else round(float(liquidez), 2),
+                'endeudamiento': None if endeudamiento is None else round(float(endeudamiento), 2),
+                'activo_corriente': round(float(ac), 2),
+                'pasivo_corriente': round(float(pc), 2),
+                'ventas': round(float(ingresos_anuales), 2),
+                'compras': round(float(gastos_anuales), 2),
                 'cartera_importe_total': round(float(total_importe), 2),
                 'cartera_importe_cobros': round(float(importe_cobros), 2),
                 'cartera_importe_pagos': round(float(importe_pagos), 2),
-                'cartera_importe_overdue_90': round(float(importe_overdue_90), 2)
+                'cartera_importe_overdue_90': round(float(importe_overdue_90), 2),
+                'fecha_corte': fecha_corte.isoformat(),
+                'corte': corte_usado,
             },
             'aging': {
                 'receivables': aging_receivables,
-                'receivables_overdue': aging_receivables_overdue,
-                'receivables_cartera': aging_receivables_cartera,
-                'payables': aging_payables
+                'receivables_cartera': aging_receivables,
+                'payables': aging_payables,
+                'tramos': list(self._TRAMOS_CARTERA),
             },
             'charts': {
                 'top_clients': top_clients,
                 'top_suppliers': top_suppliers,
-                'banks': top_banks
+                'banks': top_banks,
+                'concentracion_clientes': concentracion_clientes,
+                'concentracion_proveedores': concentracion_proveedores,
+                'brecha_clientes': brecha_clientes,
+                'brecha_proveedores': brecha_proveedores,
             },
             'cash': float(cash_balance),
             'working_capital': float(working_capital),
             'receivables': {
-                'total': float(receivables_total),
+                'total': round(float(importe_cobros), 2),
                 'aging': aging_receivables
             },
             'payables': {
-                'total': float(payables_total),
+                'total': round(float(importe_pagos), 2),
                 'aging': aging_payables
             },
-            'meta': {'data_available': True}
+            'meta': {'data_available': True, 'corte': corte_usado, 'fecha_corte': fecha_corte.isoformat()}
         }
 
     def get_receivables_breakdown(self, empresa: int, ejercicio: int, level: int = 3) -> Dict[str, Any]:
@@ -2112,43 +2224,189 @@ class FinancialService:
             'meta': {'empresa': empresa, 'ejercicio': ejercicio, 'parent': parent}
         }
 
-    def get_cartera_clients_bucket(self, empresa: int, ejercicio: int, bucket: str) -> Dict[str, Any]:
-        """
-        Returns list of clients and gross 'importe' for a given absolute bucket:
-        bucket in {'0-30','30-60','60-90','>90'}
-        """
+    def origen_tesoreria(self, empresa: int, ejercicio: int, corte: str = 'auto', clase: str = 'efectos', tipo: str = '', codigo: str = '', tramo: str = '', mes: str = '', grupo: str = '', cuenta: str = '', lado: str = '', desde: str = '') -> Dict[str, Any]:
+        """Piezas que suman una cifra del informe. Como máximo 40, las de mayor importe."""
+        fecha_corte, corte_usado = self._fecha_corte_tesoreria(ejercicio, corte)
+        if clase == 'cuentas':
+            return self._origen_cuentas(empresa, ejercicio, grupo, fecha_corte, corte_usado, cuenta, lado)
+        return self._origen_efectos(empresa, ejercicio, fecha_corte, corte_usado, tipo, codigo, tramo, mes, desde)
+
+    def _origen_efectos(self, empresa, ejercicio, fecha_corte, corte_usado, tipo, codigo, tramo, mes, desde=''):
         from datetime import date
+        qs = DatiaCarteraEfectos.objects.filter(empresa=empresa, ejercicio=ejercicio).exclude(
+            estado__in=['COBRADO', 'PAGADO', 'LIQUIDADO', 'ANULADO']
+        )
+        if tipo in ('C', 'P'):
+            qs = qs.filter(tipo_efecto=tipo)
+        if codigo:
+            qs = qs.filter(codigo_titular=codigo)
+        piezas = []
+        for fila in qs.values('fecha_vencimiento', 'fecha_emision', 'importe', 'importe_cobrado', 'estado', 'tipo_efecto', 'codigo_titular'):
+            neto = float(fila['importe'] or 0) - float(fila['importe_cobrado'] or 0)
+            if neto <= 0.01:
+                continue
+            vto = fila['fecha_vencimiento']
+            if tramo and self._tramo_cartera(vto, fecha_corte) != tramo:
+                continue
+            if mes:
+                if not vto or vto.strftime('%Y-%m') != mes:
+                    continue
+            if desde == 'hoy' and (not vto or vto < date.today()):
+                continue
+            piezas.append({
+                'codigo': str(fila['codigo_titular'] or ''),
+                'importe': neto,
+                'vto': vto.isoformat() if vto else '',
+                'emision': fila['fecha_emision'].isoformat() if fila['fecha_emision'] else '',
+                'estado': str(fila['estado'] or ''),
+                'tipo': str(fila['tipo_efecto'] or ''),
+            })
+        return self._empaquetar_origen(empresa, ejercicio, fecha_corte, corte_usado, 'Cartera de efectos', piezas, 'efectos')
+
+    def _origen_cuentas(self, empresa, ejercicio, grupo, fecha_corte, corte_usado, cuenta='', lado=''):
+        from django.db.models import Q, Sum
+        grupo = str(grupo or '')
+        cuenta = str(cuenta or '').strip()
+        exacta = False
+        if cuenta:
+            prefijos = [cuenta]
+            signo = 'haber' if lado == 'P' else 'debe'
+            exacta = True
+        elif grupo == 'activo_corriente':
+            prefijos = [p.replace('%', '') for p in self._get_balance_prefixes('activo_corriente')]
+            signo = 'debe'
+        elif grupo == 'pasivo_corriente':
+            prefijos = [p.replace('%', '') for p in self._get_balance_prefixes('pasivo_corriente')]
+            signo = 'debe'
+        elif grupo == 'proveedores':
+            prefijos = ['40', '41']
+            signo = 'haber'
+        elif grupo == 'ventas':
+            prefijos = ['7']
+            signo = 'saldo'
+        elif grupo == 'compras':
+            prefijos = ['6']
+            signo = 'saldo'
+        elif grupo == 'clientes':
+            prefijos = ['43']
+            signo = 'debe'
+        else:
+            prefijos = ['57']
+            signo = 'debe'
+        consulta = Q()
+        for prefijo in prefijos:
+            consulta |= Q(cuenta=prefijo) if exacta else Q(cuenta__startswith=prefijo)
+        filas = DatiaAcumuladosConta.objects.filter(
+            consulta, empresa=empresa, ejercicio=ejercicio, periodo__lte=12
+        ).values('cuenta').annotate(d=Sum('debe'), h=Sum('haber'), s=Sum('saldo'))
+        piezas = []
+        for fila in filas:
+            codigo = str(fila['cuenta'] or '')
+            if not codigo:
+                continue
+            if signo == 'haber':
+                valor = float(fila['h'] or 0) - float(fila['d'] or 0)
+            elif signo == 'saldo':
+                valor = float(fila['s'] or 0)
+            else:
+                valor = float(fila['d'] or 0) - float(fila['h'] or 0)
+            if abs(valor) <= 0.5:
+                continue
+            piezas.append({'codigo': codigo, 'importe': valor, 'vto': '', 'emision': '', 'estado': '', 'tipo': ''})
+        paquete = self._empaquetar_origen(empresa, ejercicio, fecha_corte, corte_usado, 'Acumulados contables', piezas, 'cuentas')
+        if grupo == 'ventas':
+            paquete['suma'] = round(abs(paquete['suma']), 2)
+        elif grupo == 'pasivo_corriente':
+            paquete['suma'] = round(abs(paquete['suma']), 2)
+        return paquete
+
+    def _empaquetar_origen(self, empresa, ejercicio, fecha_corte, corte_usado, fuente, piezas, modo):
+        piezas.sort(key=lambda item: abs(item['importe']), reverse=True)
+        suma = sum(item['importe'] for item in piezas)
+        mostradas = piezas[:40]
+        codigos = [item['codigo'] for item in mostradas if item['codigo']]
+        nombres = {}
+        if codigos:
+            for plan in DatiaPlanCuentas.objects.filter(empresa=empresa, ejercicio=ejercicio, codigo__in=codigos):
+                nombres[plan.codigo] = (plan.descripcion or '').strip()
+        faltan = [codigo for codigo in codigos if codigo not in nombres]
+        if faltan:
+            from django.db.models import Q
+            consulta = Q()
+            for item in mostradas:
+                codigo = item.get('codigo') or ''
+                if not codigo or codigo in nombres:
+                    continue
+                tipo = str(item.get('tipo') or '').strip().upper()
+                if tipo == 'C':
+                    consulta |= Q(codigo__startswith='43', codigo__endswith=codigo)
+                elif tipo == 'P':
+                    consulta |= Q(codigo__startswith='40', codigo__endswith=codigo)
+                    consulta |= Q(codigo__startswith='41', codigo__endswith=codigo)
+            if consulta:
+                for plan in DatiaPlanCuentas.objects.filter(consulta, empresa=empresa, ejercicio=ejercicio).order_by('codigo'):
+                    descripcion = (plan.descripcion or '').strip()
+                    if not descripcion:
+                        continue
+                    sufijo = str(plan.codigo or '')
+                    for item in mostradas:
+                        codigo = item.get('codigo') or ''
+                        if codigo in nombres or not sufijo.endswith(codigo):
+                            continue
+                        tipo = str(item.get('tipo') or '').strip().upper()
+                        if tipo == 'C' and not sufijo.startswith('43'):
+                            continue
+                        if tipo == 'P' and not (sufijo.startswith('40') or sufijo.startswith('41')):
+                            continue
+                        nombres[codigo] = descripcion
+                        break
+        filas = []
+        for item in mostradas:
+            nombre = nombres.get(item['codigo']) or item['codigo'] or 'Sin titular'
+            if modo == 'efectos':
+                nota = 'Vence ' + (item['vto'] or 'sin fecha')
+                if item['emision']:
+                    nota += ' · emitido ' + item['emision']
+                if item['estado']:
+                    nota += ' · ' + item['estado']
+            else:
+                nota = item['codigo']
+            filas.append({'nombre': nombre, 'nota': nota, 'importe': round(item['importe'], 2)})
+        return {
+            'filas': filas,
+            'total_piezas': len(piezas),
+            'mostradas': len(filas),
+            'suma': round(suma, 2),
+            'meta': {
+                'empresa': empresa,
+                'ejercicio': ejercicio,
+                'corte': corte_usado,
+                'fecha_corte': fecha_corte.isoformat(),
+                'fuente': fuente,
+            },
+        }
+
+    def get_cartera_clients_bucket(self, empresa: int, ejercicio: int, bucket: str, corte: str = 'auto') -> Dict[str, Any]:
+        """Clientes del tramo de vencimiento, con el pendiente neto."""
         bucket = str(bucket or '').strip()
-        valid = {'0-30', '30-60', '60-90', '>90'}
-        if bucket not in valid:
+        if bucket not in self._TRAMOS_CARTERA:
             return {'rows': [], 'meta': {'empresa': empresa, 'ejercicio': ejercicio, 'bucket': bucket}, 'total': 0.0}
+        fecha_corte, _corte = self._fecha_corte_tesoreria(ejercicio, corte)
         qs = DatiaCarteraEfectos.objects.filter(
             empresa=empresa, ejercicio=ejercicio, tipo_efecto='C'
         ).exclude(estado__in=['COBRADO', 'PAGADO', 'LIQUIDADO', 'ANULADO'])
-        rows = qs.values('fecha_vencimiento', 'importe', 'codigo_titular')
-        today = date.today()
+        rows = qs.values('fecha_vencimiento', 'importe', 'importe_cobrado', 'codigo_titular')
         agg = {}
         total = 0.0
         for r in rows:
-            vto = r['fecha_vencimiento']
-            if not vto:
-                b = '>90'
-            else:
-                ad = abs((vto - today).days)
-                if ad <= 30:
-                    b = '0-30'
-                elif ad <= 60:
-                    b = '30-60'
-                elif ad <= 90:
-                    b = '60-90'
-                else:
-                    b = '>90'
-            if b != bucket:
+            if self._tramo_cartera(r['fecha_vencimiento'], fecha_corte) != bucket:
                 continue
             code = str(r['codigo_titular'] or '').strip()
             if not code:
                 continue
-            val = float(r['importe'] or 0.0)
+            val = float(r['importe'] or 0.0) - float(r['importe_cobrado'] or 0.0)
+            if val <= 0.01:
+                continue
             total += val
             agg[code] = agg.get(code, 0.0) + val
         # Resolve names
@@ -2210,33 +2468,44 @@ class FinancialService:
         except Exception:
             ac_base, pc_base = 0.0, 1.0
         
-        # 2. Fetch Future Items
+        # 2. Vencimientos del ejercicio. Si no hay fechas posteriores a hoy, se enseña el año.
         today = date.today()
         cutoff = today + timedelta(days=30 * months)
-        
+
         qs = DatiaCarteraEfectos.objects.filter(
-            empresa=empresa, 
-            fecha_vencimiento__gte=today,
-            fecha_vencimiento__lte=cutoff
+            empresa=empresa,
+            ejercicio=ejercicio,
         ).exclude(estado__in=['COBRADO', 'PAGADO', 'LIQUIDADO', 'ANULADO'])
+        filas = list(qs.values('fecha_vencimiento', 'importe', 'importe_cobrado', 'tipo_efecto'))
+        futuros = [
+            r for r in filas
+            if r['fecha_vencimiento'] and today <= r['fecha_vencimiento'] <= cutoff
+        ]
+        sin_futuro = not futuros
         
-        rows = qs.values('fecha_vencimiento', 'importe', 'importe_cobrado', 'tipo_efecto')
-        
+        rows = filas if sin_futuro else futuros
+
         # 3. Bucket by Month
-        buckets = {} # "YYYY-MM" -> {in: 0, out: 0}
-        
-        # Initialize buckets for the next N months to ensure continuity
-        for i in range(months):
-            d = today + timedelta(days=30 * i)
-            key = d.strftime("%Y-%m")
-            buckets[key] = {'in': 0.0, 'out': 0.0}
-            
+        buckets = {}
+
+        if sin_futuro:
+            for mes in range(1, 13):
+                buckets[f'{int(ejercicio):04d}-{mes:02d}'] = {'in': 0.0, 'out': 0.0}
+        else:
+            for i in range(months):
+                d = today + timedelta(days=30 * i)
+                key = d.strftime("%Y-%m")
+                buckets[key] = {'in': 0.0, 'out': 0.0}
+
         for r in rows:
             vto = r['fecha_vencimiento']
             if not vto: continue
             
             key = vto.strftime("%Y-%m")
-            if key not in buckets: continue # Should be covered if within cutoff
+            if key not in buckets:
+                if not sin_futuro:
+                    continue
+                buckets[key] = {'in': 0.0, 'out': 0.0}
             
             imp = float(r['importe'] or 0) - float(r['importe_cobrado'] or 0)
             if imp <= 0.01: continue
@@ -2291,22 +2560,31 @@ class FinancialService:
                 alerts.append({'period': key, 'type': 'liquidez', 'threshold': umbral_liquidez, 'value': ratio})
             
             series.append({
-                'period': key, # YYYY-MM
-                'inflow': inflow,
-                'outflow': outflow,
-                'balance': running_cash,
-                'ratio': ratio
+                'period': key,
+                'inflow': round(inflow, 2),
+                'outflow': round(outflow, 2),
+                'balance': None if sin_futuro else running_cash,
+                'ratio': None if sin_futuro else ratio,
             })
-            
+
+        aviso = ''
+        if sin_futuro:
+            alerts = []
+            aviso = (
+                f'El ejercicio {int(ejercicio)} no tiene vencimientos posteriores a hoy. '
+                'El gráfico muestra los vencimientos de ese ejercicio, por mes.'
+            )
         return {
             'start_cash': current_cash,
             'forecast': series,
+            'sin_futuro': sin_futuro,
+            'aviso': aviso,
             'alerts': alerts,
             'validation': {
                 'sum_inflow': sum(x['inflow'] for x in series),
                 'sum_outflow': sum(x['outflow'] for x in series),
-                'min_balance': min((x['balance'] for x in series), default=current_cash),
-                'min_ratio': min((x.get('ratio', 0.0) for x in series), default=0.0)
+                'min_balance': min((x['balance'] for x in series if x.get('balance') is not None), default=current_cash),
+                'min_ratio': min((x['ratio'] for x in series if x.get('ratio') is not None), default=0.0)
             },
             'meta': {
                 'months': months,

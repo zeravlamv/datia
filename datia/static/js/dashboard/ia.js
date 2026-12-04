@@ -787,7 +787,13 @@ function renderAiTable(container, rows, chartConfig, isDeepDive = false, metric 
 
     let html = `<div class="ai-report-tabla"><table style="width:100%; border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums;">`;
     html += `<thead><tr style="border-bottom: 1px solid #3f3f46; color: #a1a1aa;">`;
-    html += `<th style="padding: 8px 12px; text-align: left; white-space: nowrap; vertical-align: bottom;">${gettext('Mes')}</th>`;
+    const firstLabel = String(firstRow.label || firstRow.Item || '').trim();
+    const monthNames = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    const normalizedLabel = firstLabel.toLowerCase();
+    const labelTitle = /^\d{1,2}\s+de\s+[a-záéíóúñ]+\s+de\s+\d{4}$/i.test(firstLabel)
+        ? 'Vencimiento'
+        : ((/^\d+$/.test(firstLabel) || monthNames.some((m) => normalizedLabel.startsWith(m))) ? gettext('Mes') : 'Concepto');
+    html += `<th style="padding: 8px 12px; text-align: left; white-space: nowrap; vertical-align: bottom;">${labelTitle}</th>`;
 
     // Determine columns dynamically but enforce specific order if possible
     // Order: Ventas, Costos, Imp. Margen, Margen %, Precio Medio, Pedidos
@@ -810,11 +816,14 @@ function renderAiTable(container, rows, chartConfig, isDeepDive = false, metric 
     );
 
     // [FIX] Hide irrelevant columns for Purchase/Cost mode
-    if (metric === 'purchase_amount' || metric === 'purchase' || metric === 'purchase_order') {
+    if (metric === 'purchase_amount' || metric === 'purchase' || metric === 'purchase_order' || metric === 'schedule') {
         // Purchases don't have "Cost", "Margin", "Margin %" usually (unless we have Sales Price which we don't)
         // So hide 'coste', 'imp_margin', 'margin'
         const hide = ['coste', 'imp_margin', 'margin'];
         displayKeys = displayKeys.filter(k => !hide.includes(k));
+    }
+    if (metric === 'schedule') {
+        displayKeys = displayKeys.filter(k => k !== 'ticket');
     }
 
     // Totals Accumulators
@@ -826,6 +835,7 @@ function renderAiTable(container, rows, chartConfig, isDeepDive = false, metric 
     displayKeys.forEach(k => {
         let title = k.charAt(0).toUpperCase() + k.slice(1).replace(/_/g, ' ');
         if (k === 'val') {
+            if (metric === 'schedule') title = 'Importe';
             if (metric === 'purchase_amount' || metric === 'purchase') title = gettext('Compras');
             else if (metric === 'purchase_order') title = gettext('Importe Pedidos');
             else if (metric === 'cost') title = gettext('Coste Total');
@@ -834,6 +844,7 @@ function renderAiTable(container, rows, chartConfig, isDeepDive = false, metric 
         if (k === 'coste') title = gettext('Costos');
         if (k === 'imp_margin') title = gettext('Imp. Margen');
         if (k === 'ops') {
+            if (metric === 'schedule') title = 'Efectos';
             if (metric === 'purchase_amount' || metric === 'purchase') title = gettext('Albaranes');
             else title = gettext('Pedidos');
         }
@@ -2389,6 +2400,51 @@ function anadirOrigen(container, origen) {
     container.appendChild(detalles);
 }
 
+function parsearNumeroEuroIa(texto) {
+    const limpio = String(texto || '').replace(/\./g, '').replace(',', '.').trim();
+    const n = Number(limpio);
+    return Number.isFinite(n) ? n : null;
+}
+
+function extraerTablaGraficoDesdeRespuesta(raw) {
+    const texto = String(raw || '').trim();
+    if (!texto) return null;
+    const lineas = texto.split(/\n+/).map(linea => linea.trim()).filter(Boolean);
+    if (lineas.length < 3) return null;
+    const filas = [];
+    const patron = /^[-*]?\s*(\d{1,2}\s+de\s+[a-záéíóúñ]+\s+de\s+\d{4})\s*:\s*([\d\.,]+)\s*€\s+en\s+(\d+)\s+efectos?\.?$/i;
+    for (const linea of lineas) {
+        const m = linea.match(patron);
+        if (!m) continue;
+        const importe = parsearNumeroEuroIa(m[2]);
+        const efectos = Number(m[3] || 0);
+        if (importe == null) continue;
+        filas.push({
+            label: m[1],
+            val: importe,
+            ops: efectos,
+            extra: '',
+            coste: 0,
+        });
+    }
+    if (!filas.length) return null;
+    const titulo = /^[A-ZÁÉÍÓÚÑa-záéíóúñ0-9].{0,80}$/.test(lineas[0]) ? lineas[0] : 'Resultado';
+    const resumen = lineas.find((linea, idx) => idx > 0 && !patron.test(linea) && !/^[-*]\s*/.test(linea)) || '';
+    return {
+        titulo,
+        resumen,
+        filas,
+        chart: {
+            type: 'bar',
+            indexAxis: 'x',
+            data: {
+                labels: filas.map((fila) => fila.label),
+                datasets: [{ label: 'Importe', data: filas.map((fila) => fila.val), backgroundColor: '#a855f7' }],
+            },
+        },
+    };
+}
+
 function renderAiResponse(data, container, options = {}) {
     container.innerHTML = "";
     container.style.position = "relative";
@@ -2437,8 +2493,20 @@ function renderAiResponse(data, container, options = {}) {
     }
 
     const shouldSkipText = options.skipText;
+    const tablaDesdeTexto = !['report', 'table', 'resumen', 'deep_dive_v2'].includes(data.type || '')
+        ? extraerTablaGraficoDesdeRespuesta(data.answer || data.text || '')
+        : null;
 
-    if (data.answer && !shouldSkipText) {
+    if (tablaDesdeTexto && !shouldSkipText) {
+        const titleDiv = document.createElement("div");
+        titleDiv.className = "ai-report-texto";
+        let html = `<h3 class="ai-texto-titulo">${escaparHtmlTexto(tablaDesdeTexto.titulo)}</h3>`;
+        if (tablaDesdeTexto.resumen) {
+            html += `<p class="ai-texto-parrafo">${marcarDatosTexto(escaparHtmlTexto(tablaDesdeTexto.resumen))}</p>`;
+        }
+        titleDiv.innerHTML = html;
+        contentWrapper.appendChild(titleDiv);
+    } else if (data.answer && !shouldSkipText) {
         const titleDiv = document.createElement("div");
         titleDiv.className = "ai-report-texto";
         titleDiv.innerHTML = presentarRespuesta(data.answer);
@@ -2454,6 +2522,10 @@ function renderAiResponse(data, container, options = {}) {
     if (data.type === 'report') {
         contentWrapper.appendChild(vizContainer);
         renderAiReport(vizContainer, data, options.isDeepDive || false);
+        customRendered = true;
+    } else if (tablaDesdeTexto) {
+        contentWrapper.appendChild(vizContainer);
+        renderAiTable(vizContainer, tablaDesdeTexto.filas, tablaDesdeTexto.chart, options.isDeepDive || false, 'schedule');
         customRendered = true;
     } else if (data.type === 'table') {
         contentWrapper.appendChild(vizContainer);

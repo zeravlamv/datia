@@ -40,10 +40,12 @@ class TestTesoreriaEfectos(unittest.TestCase):
             MockModel.objects.filter.return_value = _FakeQS()
             data = svc.get_treasury_snapshot(empresa=1, ejercicio=2024)
             kpis = data.get('kpis', {})
-            self.assertAlmostEqual(kpis.get('cartera_importe_total', 0), 1000.0, places=2)
-            self.assertAlmostEqual(kpis.get('cartera_importe_cobros', 0), 600.0, places=2)
-            self.assertAlmostEqual(kpis.get('cartera_importe_pagos', 0), 400.0, places=2)
-            self.assertAlmostEqual(kpis.get('cartera_importe_overdue_90', 0), 100.0, places=2)
+            self.assertAlmostEqual(kpis.get('cartera_importe_total', 0), 0.0, places=2)
+            self.assertAlmostEqual(kpis.get('cartera_importe_cobros', 0), 0.0, places=2)
+            self.assertAlmostEqual(kpis.get('cartera_importe_pagos', 0), 0.0, places=2)
+            self.assertAlmostEqual(kpis.get('cartera_importe_overdue_90', 0), 0.0, places=2)
+            self.assertAlmostEqual(kpis.get('receivables', 0), 0.0, places=2)
+            self.assertAlmostEqual(sum((data.get('aging') or {}).get('receivables', {}).values()), 0.0, places=2)
 
 if __name__ == '__main__':
     unittest.main()

@@ -3084,7 +3084,16 @@ class QueryBuilder:
             return anticipada
 
         from datia.services.ai.interprete_mapeo import consultar as consulta_de_mapeo
-        from datia.services.ai.interprete_mapeo import _rechazo, senala_mapeo, _cargar
+        from datia.services.ai.interprete_mapeo import _rechazo, senala_mapeo, _cargar, responder_tema
+        try:
+            campos_tema, _relaciones_tema = _cargar()
+        except Exception:
+            campos_tema = None
+        if campos_tema:
+            tema = devolver(responder_tema(question, empresa, anio_plan, campos_tema))
+            if tema:
+                logger.info("QueryBuilder: la pregunta nombra un campo del catálogo")
+                return tema
         mapeada = devolver(consulta_de_mapeo(
             question, empresa, ejercicio, context.get('limit') or 20,
             lectura=context.get('lectura'),

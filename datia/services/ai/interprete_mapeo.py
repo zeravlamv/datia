@@ -174,8 +174,7 @@ def _contiene(campo, raices):
     return any(raiz in texto for raiz in raices)
 
 
-def senala_mapeo(pregunta, campos):
-    """La frase nombra un concepto o un campo que está en el catálogo."""
+def _senala_estricta(pregunta, campos):
     folded = _plegar(pregunta)
     if not folded or not campos:
         return False
@@ -190,6 +189,413 @@ def senala_mapeo(pregunta, campos):
         if any(_es_importe_neto(campo) and _tabla_ok(campo, lado) for campo in campos):
             return True
     return any(_puntos_campo(campo, folded) > 0 for campo in campos)
+
+
+_NO_TEMA = {
+    'para', 'sobre', 'desde', 'hasta', 'entre', 'donde', 'cuando', 'como', 'esta', 'este',
+    'tiene', 'tienen', 'cual', 'cuales', 'todos', 'todas', 'durante', 'mismo', 'misma',
+    'mismo', 'otra', 'otro', 'otros', 'otras', 'cada', 'solo', 'solo', 'mas', 'menos',
+}
+_BANCO = ('iban', 'ccc', 'bancari')
+_FECHA_CARTERA = {
+    'vencimiento': 'fecha_vencimiento',
+    'emision': 'fecha_emision',
+}
+
+
+def _raices_de(token):
+    raices = [token]
+    if len(token) > 5 and token.endswith('es'):
+        raices.append(token[:-2])
+    if len(token) > 4 and token.endswith('s'):
+        raices.append(token[:-1])
+    return raices
+
+
+def _palabras_tema(folded):
+    palabras = []
+    for token in re.findall(r'\b[a-z]{4,}\b', folded or ''):
+        if token in _GENERICOS or token in _NO_TEMA:
+            continue
+        palabras.extend(_raices_de(token))
+    return palabras
+
+
+def _piezas_campo(campo):
+    from datia.services.ai.compilador_mapeo import _trocear
+    piezas = []
+    for nombre in (campo.field_name, campo.business_name):
+        for pieza in _trocear(nombre):
+            if len(pieza) < 4 or pieza in _GENERICOS or pieza in piezas:
+                continue
+            piezas.append(pieza)
+    return piezas
+
+
+def _pieza_en_pregunta(pieza, palabras):
+    for palabra in palabras:
+        if palabra == pieza:
+            return True
+        if len(palabra) >= 5 and (pieza.startswith(palabra) or palabra.startswith(pieza)):
+            return True
+    return False
+
+
+def _campos_por_palabra(pregunta, campos):
+    palabras = _palabras_tema(_plegar(pregunta))
+    if not palabras:
+        return []
+    return [
+        campo for campo in campos or []
+        if not _es_banco(campo) and any(_pieza_en_pregunta(pieza, palabras) for pieza in _piezas_campo(campo))
+    ]
+
+
+def _es_banco(campo):
+    return any(marca in _texto_campo(campo) for marca in _BANCO)
+
+
+def senala_mapeo(pregunta, campos):
+    """La frase nombra un concepto o una palabra de un campo activo."""
+    if _senala_estricta(pregunta, campos):
+        return True
+    return bool(_campos_por_palabra(pregunta, campos))
+
+
+def _foco_fecha(folded):
+    hallado = re.search(r'\bpor\s+(?:la\s+|el\s+|fecha\s+de\s+|fecha\s+)?([a-z]{4,})', folded or '')
+    if not hallado:
+        return ''
+    token = hallado.group(1)
+    if token in _GENERICOS or token in _NO_TEMA:
+        return ''
+    return _raices_de(token)[-1] if token.endswith('s') and len(token) > 4 else token
+
+
+def _puntos_fecha(campo, folded, foco, palabras):
+    if getattr(campo, 'papel', '') != 'fecha':
+        return 0
+    piezas = _piezas_campo(campo)
+    if not piezas:
+        return 0
+    if foco and not any(_pieza_en_pregunta(pieza, _raices_de(foco) + [foco]) for pieza in piezas):
+        return 0
+    aciertos = [pieza for pieza in piezas if _pieza_en_pregunta(pieza, palabras)]
+    if not aciertos:
+        return 0
+    puntos = 10 * len(aciertos) - 4 * (len(piezas) - len(aciertos))
+    if foco and any(_pieza_en_pregunta(pieza, _raices_de(foco) + [foco]) for pieza in piezas):
+        puntos += 8
+    tabla = _plegar(getattr(campo, 'source_table', ''))
+    if 'cartera' in tabla and re.search(r'\b(pag\w*|cobr\w*|proveedor\w*|clientes?)\b', folded):
+        puntos += 3
+    if 'movimiento' in tabla and re.search(r'\b(pag\w*|cobr\w*)\b', folded):
+        puntos -= 6
+    return puntos
+
+
+def _sentido_cartera(folded):
+    pago = bool(re.search(r'\b(pag\w*|proveedor\w*)\b', folded or ''))
+    cobro = bool(re.search(r'\b(cobr\w*|clientes?)\b', folded or ''))
+    if pago and cobro:
+        return 'ambos'
+    if pago:
+        return 'P'
+    if cobro:
+        return 'C'
+    return ''
+
+
+def _columna_cartera(campo):
+    for pieza in _piezas_campo(campo):
+        if pieza in _FECHA_CARTERA:
+            return _FECHA_CARTERA[pieza]
+    return ''
+
+
+def _es_cartera(campo):
+    return 'cartera' in _plegar(getattr(campo, 'source_table', ''))
+
+
+def _anio_tema(pregunta, ejercicio):
+    hallados = re.findall(r'\b(20\d{2})\b', pregunta or '')
+    try:
+        return int(hallados[-1] if hallados else ejercicio)
+    except (TypeError, ValueError):
+        return None
+
+
+def _euros_tema(valor):
+    try:
+        amount = f'{float(valor):,.2f}'
+    except (TypeError, ValueError):
+        amount = '0,00'
+    return amount.replace(',', 'X').replace('.', ',').replace('X', '.') + ' €'
+
+
+def _fecha_tema(valor):
+    meses = (
+        'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+        'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',
+    )
+    try:
+        return f'{valor.day} de {meses[valor.month - 1]} de {valor.year}'
+    except (AttributeError, IndexError):
+        return str(valor)[:10]
+
+
+def _rotulo_tema(pregunta):
+    texto = ' '.join((pregunta or '').split())
+    if not texto:
+        return 'Consulta'
+    if len(texto) > 90:
+        texto = texto[:87].rstrip() + '…'
+    return texto[0].upper() + texto[1:]
+
+
+def _respuesta_tema(texto, sugerencias=None):
+    reply = {'type': 'text', 'text': texto, 'answer': texto, 'source': 'tema'}
+    if sugerencias:
+        reply['type'] = 'ambiguity_alert'
+        reply['suggestions'] = sugerencias
+    return {'reply': reply}
+
+
+def _elegir_fecha(pregunta, campos):
+    folded = _plegar(pregunta)
+    palabras = _palabras_tema(folded)
+    foco = _foco_fecha(folded)
+    puntuados = []
+    for campo in campos or []:
+        puntos = _puntos_fecha(campo, folded, foco, palabras)
+        if puntos > 0:
+            puntuados.append((puntos, campo))
+    if not puntuados:
+        return None, None
+    puntuados.sort(key=lambda item: (-item[0], item[1].id))
+    mejor, segundo = puntuados[0], puntuados[1] if len(puntuados) > 1 else None
+    if segundo and mejor[0] - segundo[0] < 4 and mejor[1].field_name != segundo[1].field_name:
+        return 'varias', [mejor[1], segundo[1]]
+    return mejor[1], None
+
+
+def _sugerir_fechas(campos, sentido):
+    lado = 'pagos' if sentido == 'P' else ('cobros' if sentido == 'C' else 'importes')
+    sugerencias = []
+    for campo in campos:
+        nombre = (campo.business_name or campo.field_name or '').strip()
+        sugerencias.append({
+            'label': nombre,
+            'query': f'{lado} por {nombre}',
+        })
+    return _respuesta_tema(
+        'Hay varias fechas con ese nombre. Elige cuál quieres.',
+        sugerencias,
+    )
+
+
+def _sugerir_sentido(fecha):
+    nombre = (fecha.business_name or 'vencimiento').strip()
+    return _respuesta_tema(
+        f'{nombre} puede ser de pago o de cobro. Elige uno.',
+        [
+            {'label': 'Pagos', 'query': f'pagos por {nombre}'},
+            {'label': 'Cobros', 'query': f'cobros por {nombre}'},
+        ],
+    )
+
+
+def _leer_filas(sql, params, limite):
+    from django.db import connections
+    from datia.services.ai.semantic_plan import SemanticPlan
+    alias = 'analytics' if 'analytics' in connections.databases else 'default'
+    dialecto = SemanticPlan.dialecto_actual()
+    base = re.sub(r'\s+ORDER\s+BY\s+.+$', '', sql.strip(), flags=re.I | re.S)
+    if dialecto == 'sqlserver':
+        lista = base.replace('SELECT ', f'SELECT TOP {int(limite)} ', 1) + ' ' + sql.strip()[len(base):]
+    else:
+        lista = sql.strip() + f' LIMIT {int(limite)}'
+    with connections[alias].cursor() as cur:
+        cur.execute(
+            'SELECT COUNT(*), COALESCE(SUM(importe), 0), COALESCE(SUM(cuenta), 0) FROM (' + base + ') AS totales',
+            params,
+        )
+        cuenta_fechas, total, efectos = cur.fetchone()
+        cur.execute(lista, params)
+        filas = cur.fetchall()
+    return int(cuenta_fechas or 0), float(total or 0), int(efectos or 0), filas
+
+
+def _texto_fechas(pregunta, year, etiqueta, filas_meta, unidad):
+    cuenta_fechas, total, efectos, filas = filas_meta
+    titulo = _rotulo_tema(pregunta)
+    if not filas:
+        return _respuesta_tema(
+            f'# {titulo}\nEn {year} no hay {etiqueta}.'
+        )
+    lineas = [
+        f'# {titulo}',
+        f'{etiqueta[:1].upper()}{etiqueta[1:]} en {year}.',
+    ]
+    for fecha, importe, cuenta in filas:
+        numero = int(cuenta or 0)
+        documento = unidad if numero == 1 else ('efectos' if unidad == 'efecto' else unidad + 's')
+        lineas.append(f'- {_fecha_tema(fecha)}: {_euros_tema(importe)} en {numero} {documento}.')
+    nombre_total = 'efectos' if unidad == 'efecto' else 'registros'
+    lineas.append(f'Total: {_euros_tema(total)} en {efectos} {nombre_total} y {cuenta_fechas} fechas.')
+    if cuenta_fechas > len(filas):
+        lineas.append(f'Muestro las primeras {len(filas)} fechas. El total incluye las {cuenta_fechas}.')
+    return _respuesta_tema('\n'.join(lineas))
+
+
+def _cartera_por_fecha(pregunta, empresa, year, fecha, sentido):
+    columna = _columna_cartera(fecha)
+    if columna not in ('fecha_vencimiento', 'fecha_emision'):
+        return None
+    if sentido == 'ambos' or not sentido:
+        return _sugerir_sentido(fecha)
+    nombre = 'vencimiento' if columna == 'fecha_vencimiento' else 'emisión'
+    lado = 'pago' if sentido == 'P' else 'cobro'
+    sql = f'''
+        SELECT {columna} AS fecha,
+               COALESCE(SUM(importe - COALESCE(importe_cobrado, 0)), 0) AS importe,
+               COUNT(*) AS cuenta
+        FROM datia_financial_cartera
+        WHERE empresa = %s AND ejercicio = %s AND tipo_efecto = %s
+          AND estado = 'PENDIENTE' AND {columna} IS NOT NULL
+        GROUP BY {columna}
+        ORDER BY {columna}
+    '''
+    try:
+        meta = _leer_filas(sql, [int(empresa), int(year), sentido], 400)
+    except Exception:
+        logger.exception('Interprete: no se pudo agrupar la cartera por %s', columna)
+        return _respuesta_tema(f'No he podido leer el pendiente de {lado} por fecha de {nombre}.')
+    return _texto_fechas(pregunta, year, f'pendiente de {lado} por fecha de {nombre}', meta, 'efecto')
+
+
+def _cifra_de_fecha(fecha, campos):
+    cifras = [
+        campo for campo in campos
+        if campo.source_id == fecha.source_id and campo.papel == 'cifra' and not _es_banco(campo)
+    ]
+    if not cifras:
+        return None
+
+    def clave(campo):
+        texto = _texto_campo(campo).replace(' ', '')
+        return (
+            0 if 'importeneto' in texto else 1,
+            0 if 'importe' in texto else 1,
+            campo.id,
+        )
+
+    return min(cifras, key=clave)
+
+
+def _suma_por_fecha(pregunta, empresa, year, fecha, campos):
+    from datia.services.ai.compilador_mapeo import _columna_de, _columnas
+    from datia.services.ai.semantic_plan import SemanticPlan
+    cifra = _cifra_de_fecha(fecha, campos)
+    if cifra is None:
+        return None
+    columnas = _columnas(fecha.local)
+    if cifra.source_id != fecha.source_id:
+        return None
+    dialecto = SemanticPlan.dialecto_actual()
+    col_fecha = _ident(nombre_fisico(fecha, columnas), dialecto)
+    col_cifra = _ident(nombre_fisico(cifra, columnas), dialecto)
+    col_empresa = _ident(_columna_de(campos, fecha.source_id, _EMPRESAS, columnas), dialecto)
+    col_anio = _ident(_columna_de(campos, fecha.source_id, _ANIOS, columnas), dialecto)
+    tabla = _ident((fecha.local or '').lower(), dialecto)
+    if not all((col_fecha, col_cifra, col_empresa, tabla)):
+        return None
+    donde = f'WHERE {col_empresa} = %s'
+    params = [int(empresa)]
+    if col_anio and year is not None:
+        donde += f' AND {col_anio} = %s'
+        params.append(int(year))
+    donde += f' AND {col_fecha} IS NOT NULL'
+    sql = f'''
+        SELECT {col_fecha} AS fecha, COALESCE(SUM({col_cifra}), 0) AS importe, COUNT(*) AS cuenta
+        FROM {tabla}
+        {donde}
+        GROUP BY {col_fecha}
+        ORDER BY {col_fecha}
+    '''
+    etiqueta = (cifra.business_name or cifra.field_name or 'importe').strip()
+    corte = (fecha.business_name or fecha.field_name or 'fecha').strip()
+    try:
+        meta = _leer_filas(sql, params, 400)
+    except Exception:
+        logger.exception('Interprete: no se pudo agrupar %s por %s', etiqueta, corte)
+        return None
+    return _texto_fechas(pregunta, year, f'{etiqueta} por {corte}', meta, 'registro')
+
+
+def _nombre_tabla(tabla):
+    texto = re.sub(r'([a-z])([A-Z])', r'\1 \2', tabla or '')
+    return texto.replace('_', ' ').strip() or 'el catálogo'
+
+
+def _columnas_del_tema(pregunta, campos):
+    coinciden = _campos_por_palabra(pregunta, campos)
+    if not coinciden:
+        return None
+    por_tabla = {}
+    for campo in coinciden:
+        por_tabla.setdefault(campo.source_id, []).append(campo)
+    fuente = max(por_tabla, key=lambda clave: (len(por_tabla[clave]), -clave))
+    nombrados = []
+    vistos = set()
+    for campo in list(por_tabla[fuente]) + [
+        campo for campo in campos
+        if campo.source_id == fuente and campo.papel in ('cifra', 'fecha', 'agrupador', 'nombre')
+    ]:
+        if _es_banco(campo) or campo.id in vistos:
+            continue
+        vistos.add(campo.id)
+        nombre = (campo.business_name or campo.field_name or '').strip()
+        if nombre and nombre not in nombrados:
+            nombrados.append(nombre)
+        if len(nombrados) >= 8:
+            break
+    if not nombrados:
+        return None
+    tabla = _nombre_tabla(por_tabla[fuente][0].source_table)
+    texto = (
+        f'# {_rotulo_tema(pregunta)}\n'
+        f'En {tabla} están estos datos: {", ".join(nombrados)}.\n'
+        'Puedo sumar una cifra por una de esas fechas. Por ejemplo: «pagos por vencimiento».'
+    )
+    return _respuesta_tema(texto)
+
+
+def responder_tema(pregunta, empresa, ejercicio, campos):
+    """Agrupa por una fecha del catálogo o dice qué columnas hay. None si la frase ya tiene otra vía."""
+    if not pregunta or not campos:
+        return None
+    year = _anio_tema(pregunta, ejercicio)
+    if year is None:
+        return None
+    elegido, otras = _elegir_fecha(pregunta, campos)
+    if elegido == 'varias':
+        return _sugerir_fechas(otras, _sentido_cartera(_plegar(pregunta)))
+    if elegido is not None:
+        columna = _columna_cartera(elegido)
+        cartera = _es_cartera(elegido) or bool(columna)
+        if cartera and columna:
+            return _cartera_por_fecha(
+                pregunta, empresa, year, elegido, _sentido_cartera(_plegar(pregunta)),
+            )
+        if cartera:
+            return _columnas_del_tema(pregunta, campos)
+        suma = _suma_por_fecha(pregunta, empresa, year, elegido, campos)
+        if suma:
+            return suma
+    if _senala_estricta(pregunta, campos):
+        return None
+    return _columnas_del_tema(pregunta, campos)
 
 
 def _pide_conjunto(pregunta):
